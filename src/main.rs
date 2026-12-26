@@ -1300,7 +1300,7 @@ fn worker_loop(
             .map(|s| s.transport())
             .unwrap_or(Transport::Usb);
         let eff_fps = if is_royuan {
-            cfg.capture_fps.min(5)
+            cfg.capture_fps
         } else {
             match active_transport {
                 Transport::Usb | Transport::OpenRgb => cfg.capture_fps,
@@ -1483,6 +1483,21 @@ fn worker_loop(
                             Ok(()) => {
                                 active_brightness = target_brightness;
                                 last_brightness_send_at = Some(Instant::now());
+                                if is_royuan {
+                                    // ROYUAN applies brightness in RGB inside `0x0E`, so push current color (including 0,0,0 dim-off).
+                                    if target_brightness == 0 {
+                                        let led_hue = calibrate_led_hue(cur.hue);
+                                        if let Err(e) = active_sink.set_color(led_hue, cur.sat) {
+                                            log_line("hid", &format!("royuan dim-off failed: {e}"));
+                                            sink = None;
+                                            active_device = None;
+                                            active_royuan = None;
+                                            active_openrgb_name = None;
+                                        }
+                                    } else {
+                                        pending_color = Some(cur);
+                                    }
+                                }
                             }
                             Err(e) => {
                                 log_line("hid", &format!("set_brightness failed: {e}"));

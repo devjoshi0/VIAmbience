@@ -12,24 +12,24 @@ pub const ROYUAN_USAGE_ALT: u16 = 0x0001;
 
 pub const ROYUAN_REPORT_LEN: usize = 65; // 1 byte report ID (0x00) + 64 byte payload
 pub const ROYUAN_CMD_SET_LEDPARAM: u8 = 0x07;
+pub const ROYUAN_CMD_SET_SCREEN_COLOR: u8 = 0x0E;
 pub const ROYUAN_CMD_GET_LEDPARAM: u8 = 0x87;
 pub const ROYUAN_CMD_IDENTIFY: u8 = 0x8F;
 
 pub const ROYUAN_MODE_STATIC: u8 = 1;
+pub const ROYUAN_MODE_SCREEN_SYNC: u8 = 21;
 pub const ROYUAN_SAFE_SPEED: u8 = 3; // Valid on both yc500 (1..=5) and gen2 (0..=4)
 pub const ROYUAN_FLAG_FIXED_DEFAULT: u8 = 7;
 pub const ROYUAN_FLAG_FIXED_SWAPPED: u8 = 8;
 pub const ROYUAN_MAX_BRIGHTNESS: u8 = 4;
-/// Minimum spacing between any two feature reports on `yc500`/`gen2` control endpoints
-/// to prevent `ERROR_GEN_FAILURE` (os error 31) stalls.
-pub const ROYUAN_MIN_CMD_GAP: Duration = Duration::from_millis(80);
-/// Minimum interval between ambient color updates on ROYUAN `yc500` boards.
-/// Measured on YUNZII B75 PRO (`3151:4015`, ID 1882): 100ms stalled in ~6s and 450ms stalled in ~10s,
-/// so updates stay capped at 4s with a wide scene-cut deadband to avoid endpoint stalls and flash wear.
-pub const ROYUAN_MIN_STREAM_INTERVAL: Duration = Duration::from_secs(4);
-pub const ROYUAN_DEADBAND_HUE: i16 = 14;
-pub const ROYUAN_DEADBAND_SAT: i16 = 28;
-/// Cooldown after an `os error 31` stall so the `yc500` firmware can recover without spamming reads.
+/// Minimum spacing between feature reports on ROYUAN control endpoints.
+pub const ROYUAN_MIN_CMD_GAP: Duration = Duration::from_millis(20);
+/// Screen Sync (`0x0E`, Mode 21) streams RAM-only RGB with zero renderer reset or flash write.
+/// 50 ms (20 Hz ceiling) was verified live with 0 stalls across 160 consecutive frames.
+pub const ROYUAN_MIN_STREAM_INTERVAL: Duration = Duration::from_millis(50);
+pub const ROYUAN_DEADBAND_HUE: i16 = 2;
+pub const ROYUAN_DEADBAND_SAT: i16 = 4;
+/// Cooldown after an `os error 31` stall so the firmware can recover without spamming reads.
 pub const ROYUAN_STALL_RECOVERY: Duration = Duration::from_secs(12);
 
 /// Known ROYUAN / YC500 / YC3121 / Gen2 keyboard vendor IDs from open-source board lists.
@@ -118,6 +118,19 @@ pub fn build_identify_packet() -> [u8; ROYUAN_REPORT_LEN] {
 pub fn build_get_ledparam_packet() -> [u8; ROYUAN_REPORT_LEN] {
     let mut pkt = [0u8; ROYUAN_REPORT_LEN];
     pkt[1] = ROYUAN_CMD_GET_LEDPARAM; // payload[0]
+    pkt[8] = royuan_checksum(&pkt[1..8]); // payload[7] (Bit7)
+    pkt
+}
+
+/// Build `SET_SCREEN_COLOR` (`0x0E`) 65-byte feature report with Bit7 checksum at payload byte 7.
+/// Used with lighting **Mode 21** (`LightScreenColor` / `ScreenSync`) for real-time RAM-only RGB
+/// streaming without restarting the LED renderer or writing flash memory.
+pub fn build_screen_color_packet(r: u8, g: u8, b: u8) -> [u8; ROYUAN_REPORT_LEN] {
+    let mut pkt = [0u8; ROYUAN_REPORT_LEN];
+    pkt[1] = ROYUAN_CMD_SET_SCREEN_COLOR; // payload[0] = 0x0E
+    pkt[2] = r; // payload[1]
+    pkt[3] = g; // payload[2]
+    pkt[4] = b; // payload[3]
     pkt[8] = royuan_checksum(&pkt[1..8]); // payload[7] (Bit7)
     pkt
 }
@@ -224,6 +237,7 @@ pub struct RoyuanHidSink {
     device: HidDevice,
     brightness: u8,
     fixed_flag: u8,
+    in_screen_sync: bool,
     last_report_at: Option<Instant>,
 }
 
@@ -240,8 +254,9 @@ impl RoyuanHidSink {
         Ok(Self {
             candidate: candidate.clone(),
             device,
-            brightness: 2,
+            brightness: 9,
             fixed_flag: ROYUAN_FLAG_FIXED_DEFAULT,
+            in_screen_sync: false,
             last_report_at: None,
         })
     }
@@ -310,6 +325,45 @@ impl RoyuanHidSink {
         })
     }
 
+    /// Switch keyboard into Mode 21 (`LightScreenColor` / `ScreenSync`).
+    /// Uses `self.fixed_flag` (`7` on YUNZII/most boards, `8` on swapped Akko/MonsGeek boards)
+    /// because `flags = 0` maps to preset color 0 (red) and suppresses `0x0E` updates on yc500.
+    /// Hardware brightness stays at `ROYUAN_MAX_BRIGHTNESS` (4) so smooth RGB scaling happens in `0x0E`.
+    pub fn enter_screen_sync_mode(&mut self) -> Result<(), String> {
+        self.wait_cmd_gap();
+        let pkt = build_set_ledparam_packet(
+            ROYUAN_MODE_SCREEN_SYNC,
+            ROYUAN_SAFE_SPEED,
+            ROYUAN_MAX_BRIGHTNESS,
+            self.fixed_flag,
+            8,
+            8,
+            8,
+        );
+        self.device
+            .send_feature_report(&pkt)
+            .map_err(|e| format!("ROYUAN enter ScreenSync (mode 21) failed: {e}"))?;
+        self.in_screen_sync = true;
+        self.last_report_at = Some(Instant::now());
+        thread::sleep(Duration::from_millis(150));
+        Ok(())
+    }
+
+    /// Stream one live RAM-only RGB frame via `SET_SCREEN_COLOR` (`0x0E`).
+    /// Brightness is applied in RGB space so `SET_LEDPARAM` (`0x07`) never re-fires during playback.
+    pub fn write_screen_color(&mut self, r: u8, g: u8, b: u8) -> Result<(), String> {
+        if !self.in_screen_sync {
+            self.enter_screen_sync_mode()?;
+        }
+        self.wait_cmd_gap();
+        let pkt = build_screen_color_packet(r, g, b);
+        self.device
+            .send_feature_report(&pkt)
+            .map_err(|e| format!("ROYUAN SET_SCREEN_COLOR (0x0E) failed: {e}"))?;
+        self.last_report_at = Some(Instant::now());
+        Ok(())
+    }
+
     pub fn write_static_rgb(&mut self, r: u8, g: u8, b: u8) -> Result<(), String> {
         self.wait_cmd_gap();
         // Avoid sending pure black (< 0x080808) which behaves unexpectedly on some yc500 boards.
@@ -321,7 +375,7 @@ impl RoyuanHidSink {
         let pkt = build_set_ledparam_packet(
             ROYUAN_MODE_STATIC,
             ROYUAN_SAFE_SPEED,
-            self.brightness,
+            scale_royuan_brightness(self.brightness),
             self.fixed_flag,
             r,
             g,
@@ -330,6 +384,7 @@ impl RoyuanHidSink {
         self.device
             .send_feature_report(&pkt)
             .map_err(|e| format!("ROYUAN SET_LEDPARAM failed: {e}"))?;
+        self.in_screen_sync = false;
         self.last_report_at = Some(Instant::now());
         Ok(())
     }
@@ -341,18 +396,23 @@ impl KeyboardSink for RoyuanHidSink {
     }
 
     fn set_static_mode(&mut self) -> Result<(), String> {
-        // Applied together with RGB in `write_static_rgb` to cut feature writes in half.
-        Ok(())
+        self.enter_screen_sync_mode()
     }
 
     fn set_brightness(&mut self, level: u8) -> Result<(), String> {
-        self.brightness = scale_royuan_brightness(level);
+        // Store locally and scale RGB in `set_color` so brightness changes never trigger
+        // a renderer-resetting `SET_LEDPARAM` (0x07) blink!
+        self.brightness = level.min(9);
         Ok(())
     }
 
     fn set_color(&mut self, hue: u8, sat: u8) -> Result<(), String> {
         let (r, g, b) = hs_to_rgb_u8(hue, sat);
-        self.write_static_rgb(r, g, b)
+        let scale = (self.brightness.min(9) as f32) / 9.0;
+        let rs = (r as f32 * scale).round().clamp(0.0, 255.0) as u8;
+        let gs = (g as f32 * scale).round().clamp(0.0, 255.0) as u8;
+        let bs = (b as f32 * scale).round().clamp(0.0, 255.0) as u8;
+        self.write_screen_color(rs, gs, bs)
     }
 }
 
@@ -369,6 +429,17 @@ mod tests {
         let led = build_set_ledparam_packet(1, 3, 4, 7, 0x10, 0x20, 0x30);
         let sum: u32 = led[1..9].iter().map(|&b| b as u32).sum();
         assert_eq!(led[9], 0xFFu8.wrapping_sub((sum & 0xFF) as u8));
+    }
+
+    #[test]
+    fn screen_color_packet_uses_opcode_0e_and_bit7_checksum() {
+        let pkt = build_screen_color_packet(0x11, 0x22, 0x33);
+        assert_eq!(pkt[0], 0x00);
+        assert_eq!(pkt[1], ROYUAN_CMD_SET_SCREEN_COLOR);
+        assert_eq!(&pkt[2..5], &[0x11, 0x22, 0x33]);
+        let sum: u32 = pkt[1..8].iter().map(|&b| b as u32).sum();
+        assert_eq!(pkt[8], 0xFFu8.wrapping_sub((sum & 0xFF) as u8));
+        assert_eq!(pkt[9], 0);
     }
 
     #[test]

@@ -191,6 +191,7 @@ fn main() {
     let list_only = args.iter().any(|a| a == "--list-hid");
     let include_all = args.iter().any(|a| a == "--all");
     let royuan_only = args.iter().any(|a| a == "--probe-royuan");
+    let royuan_stream = args.iter().any(|a| a == "--test-royuan-stream");
 
     let Some(_guard) = SingleInstanceGuard::try_acquire() else {
         eprintln!(
@@ -212,7 +213,7 @@ fn main() {
         return;
     }
 
-    if royuan_only {
+    if royuan_only || royuan_stream {
         let devices = available_royuan_devices(&api);
         if devices.is_empty() {
             println!("No ROYUAN command interface (0xFFFF:0x0002) detected.");
@@ -220,16 +221,66 @@ fn main() {
         }
         for d in devices {
             println!(
-                "=== Read-only ROYUAN probe: {} ({:04x}:{:04x}) ===",
+                "=== {} ROYUAN probe: {} ({:04x}:{:04x}) ===",
+                if royuan_stream { "Stream test" } else { "Read-only" },
                 d.short_label(),
                 d.vid,
                 d.pid
             );
-            match RoyuanHidSink::open_candidate(&api, &d).and_then(|mut s| s.read_device_state()) {
-                Ok(rb) => println!(
-                    "OK id={} mode={} speed={} bri={} flags={} RGB=({}, {}, {})",
-                    rb.device_id, rb.mode, rb.speed, rb.brightness, rb.flags, rb.r, rb.g, rb.b
-                ),
+            let mut sink = match RoyuanHidSink::open_candidate(&api, &d) {
+                Ok(s) => s,
+                Err(e) => {
+                    println!("Open error: {e}");
+                    continue;
+                }
+            };
+            match sink.read_device_state() {
+                Ok(rb) => {
+                    println!(
+                        "Initial: id={} mode={} speed={} bri={} flags={} RGB=({}, {}, {})",
+                        rb.device_id, rb.mode, rb.speed, rb.brightness, rb.flags, rb.r, rb.g, rb.b
+                    );
+                    if !royuan_stream {
+                        continue;
+                    }
+                    if let Err(e) = sink.enter_screen_sync_mode() {
+                        println!("enter_screen_sync_mode FAILED: {e}");
+                        continue;
+                    }
+                    match sink.read_device_state() {
+                        Ok(rb2) => println!(
+                            "After Mode 21: mode={} speed={} bri={} flags={} RGB=({}, {}, {})",
+                            rb2.mode, rb2.speed, rb2.brightness, rb2.flags, rb2.r, rb2.g, rb2.b
+                        ),
+                        Err(e) => println!("Readback after Mode 21 FAILED: {e}"),
+                    }
+                    println!("Streaming SET_SCREEN_COLOR (0x0E) at 20 Hz for 8 seconds (BLUE -> CYAN -> GREEN -> YELLOW -> RED)...");
+                    let stops = [(0u8, 0u8, 255u8), (0, 255, 255), (0, 255, 0), (255, 255, 0), (255, 0, 0)];
+                    let mut ok = 0u32;
+                    let mut err = 0u32;
+                    let total = 160u32;
+                    for i in 0..total {
+                        let seg = ((i as usize) * (stops.len() - 1)) / (total as usize);
+                        let seg_start = (seg * (total as usize)) / (stops.len() - 1);
+                        let seg_end = (((seg + 1) * (total as usize)) / (stops.len() - 1)).max(seg_start + 1);
+                        let t = (i as usize - seg_start) as f32 / (seg_end - seg_start) as f32;
+                        let c0 = stops[seg];
+                        let c1 = stops[(seg + 1).min(stops.len() - 1)];
+                        let r = (c0.0 as f32 + (c1.0 as f32 - c0.0 as f32) * t).round() as u8;
+                        let g = (c0.1 as f32 + (c1.1 as f32 - c0.1 as f32) * t).round() as u8;
+                        let b = (c0.2 as f32 + (c1.2 as f32 - c0.2 as f32) * t).round() as u8;
+                        match sink.write_screen_color(r, g, b) {
+                            Ok(()) => ok += 1,
+                            Err(e) => {
+                                err += 1;
+                                println!("  frame {i} ERR: {e}");
+                                break;
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    println!("Stream summary: ok={ok} err={err}");
+                }
                 Err(e) => println!("Readback error: {e}"),
             }
         }

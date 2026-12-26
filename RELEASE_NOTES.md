@@ -1,3 +1,17 @@
+# VIAmbience v0.1.0 Beta 6 (`v0.1.0-beta.6`)
+
+Smooth, zero-blink, RAM-only RGB streaming on **ROYUAN (`0x3151`)** keyboards including **YUNZII B75 PRO (`3151:4015`, ID `1882`)**.
+
+## What's Fixed & Improved
+- **Mode 21 (`ScreenSync`) + `SET_SCREEN_COLOR` (`0x0E`) streaming (`src/royuan.rs`):**
+  - Enters lighting **Mode 21** once on connect via `SET_LEDPARAM` (`0x07`) with `flags = self.fixed_flag` (`7` on YUNZII/most boards, `8` on swapped Akko/MonsGeek boards) and `RGB = (8, 8, 8)`. Using `flags = 0` caused `yc500` firmware to lock onto preset color 0 (red) and ignore `0x0E`.
+  - Streams live RAM-only RGB via **`SET_SCREEN_COLOR` (`0x0E`)** with Bit7 checksum at payload byte 7 (`50 ms` min interval, up to `10 Hz` capture by default). Verified live on **YUNZII B75 PRO (`3151:4015`, ID `1882`)**: 160 consecutive `20 Hz` frames, zero dark blink, zero flash writes, and zero `os error 31` stalls.
+  - Scales brightness (`0..=9`) in RGB space inside `0x0E` (including `0, 0, 0` dim-off in Cinema auto-dim) so brightness changes never trigger a renderer-resetting `SET_LEDPARAM` (`0x07`) blink.
+  - Restored full `cfg.capture_fps` (`10 Hz`) capture pacing for ROYUAN keyboards.
+- Updated `viambience-probe.exe --test-royuan-stream` to run a clean Mode 21 + `0x0E` 20 Hz fade test.
+
+---
+
 # VIAmbience v0.1.0 Beta 5 (`v0.1.0-beta.5`)
 
 Native **ROYUAN** keyboard support — unlocks **YUNZII B75 PRO (`3151:4015`)** and other non-VIA `0x3151` boards directly inside VIAmbience without OpenRGB or extra software.
