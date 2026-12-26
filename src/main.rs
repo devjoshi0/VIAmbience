@@ -29,7 +29,7 @@ use viambience::mutex::SingleInstanceGuard;
 use viambience::openrgb::OpenRgbSink;
 use viambience::royuan::{
     available_royuan_devices, RoyuanCandidate, RoyuanHidSink, ROYUAN_DEADBAND_HUE,
-    ROYUAN_DEADBAND_SAT, ROYUAN_MIN_STREAM_INTERVAL,
+    ROYUAN_DEADBAND_SAT, ROYUAN_MIN_STREAM_INTERVAL, ROYUAN_STALL_RECOVERY,
 };
 use viambience::panel::{CompactPanel, PanelAction, PanelSnapshot};
 use viambience::startup::{is_run_on_startup_enabled, set_run_on_startup};
@@ -896,7 +896,7 @@ fn worker_loop(
                                             log_line("royuan", &format!("readback failed: {e}"));
                                             if e.contains("os error 31") {
                                                 send_status(
-                                                    format!("Unplug & replug {}", roy.display_name()),
+                                                    format!("Recovering {} (waiting 12s)", roy.display_name()),
                                                     TrayIconKind::Blocked,
                                                     false,
                                                     roy.display_name(),
@@ -907,13 +907,15 @@ fn worker_loop(
                                                     cfg.flash_min_interval_s,
                                                 );
                                                 let _ = ui_tx.send(UiUpdate::TestResult {
-                                                    message: "Keyboard endpoint stalled (error 31). Unplug & replug USB cable.".into(),
+                                                    message: "Endpoint busy (error 31). Auto-recovering in 12s (or replug USB).".into(),
                                                     ok: Some(false),
                                                     awaiting_verdict: false,
                                                 });
                                                 wake(hwnd_raw, WM_WORKER_EVENT);
+                                                backoff = ROYUAN_STALL_RECOVERY;
+                                            } else {
+                                                backoff = next_backoff(backoff);
                                             }
-                                            backoff = next_backoff(backoff);
                                         }
                                     },
                                     Err(e) => {
@@ -1513,11 +1515,12 @@ fn worker_loop(
                                     log_line("hid", &format!("set_color failed: {e}"));
                                     if e.contains("os error 31") {
                                         let _ = ui_tx.send(UiUpdate::TestResult {
-                                            message: "Keyboard endpoint stalled (error 31). Unplug & replug USB cable.".into(),
+                                            message: "Endpoint busy (error 31). Auto-recovering in 12s (or replug USB).".into(),
                                             ok: Some(false),
                                             awaiting_verdict: false,
                                         });
                                         wake(hwnd_raw, WM_WORKER_EVENT);
+                                        backoff = ROYUAN_STALL_RECOVERY;
                                     }
                                     sink = None;
                                     active_device = None;
