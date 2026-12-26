@@ -1030,6 +1030,9 @@ fn worker_loop(
 }
 
 fn main() {
+    std::panic::set_hook(Box::new(|info| {
+        log_line("panic", &format!("{info}"));
+    }));
     let after_update = std::env::args().any(|a| a == "--after-update");
     let _instance_guard = if after_update {
         // Wait briefly for the previous process to finish exiting and release the mutex.
@@ -1209,22 +1212,26 @@ fn main() {
                             Ok(None) => {
                                 pending_update = None;
                                 tray.set_update_label("Check for Updates", true);
-                                let mut s = snap.borrow_mut();
-                                s.update_version = None;
-                                s.updating = false;
-                                if manual {
-                                    s.test_message =
-                                        format!("You're up to date (v{CURRENT_VERSION}).");
-                                    s.test_ok = Some(true);
+                                {
+                                    let mut s = snap.borrow_mut();
+                                    s.update_version = None;
+                                    s.updating = false;
+                                    if manual {
+                                        s.test_message =
+                                            format!("You're up to date (v{CURRENT_VERSION}).");
+                                        s.test_ok = Some(true);
+                                    }
                                 }
                                 panel.update(snap.borrow().clone());
                             }
                             Err(e) => {
                                 log_line("update", &e);
                                 if manual {
-                                    let mut s = snap.borrow_mut();
-                                    s.test_message = e;
-                                    s.test_ok = Some(false);
+                                    {
+                                        let mut s = snap.borrow_mut();
+                                        s.test_message = e;
+                                        s.test_ok = Some(false);
+                                    }
                                     panel.update(snap.borrow().clone());
                                 }
                             }
@@ -1240,10 +1247,12 @@ fn main() {
                                     .unwrap_or("Check for Updates"),
                                 true,
                             );
-                            let mut s = snap.borrow_mut();
-                            s.updating = false;
-                            s.test_message = e;
-                            s.test_ok = Some(false);
+                            {
+                                let mut s = snap.borrow_mut();
+                                s.updating = false;
+                                s.test_message = e;
+                                s.test_ok = Some(false);
+                            }
                             panel.update(snap.borrow().clone());
                         }
                         UpdateEvent::InstallSucceeded => {

@@ -1,3 +1,13 @@
+# VIAmbience v0.1.0 Beta 3 (`v0.1.0-beta.3`)
+
+Hotfix release resolving the crash 3 seconds after launch.
+
+## What's Fixed
+- **Fixed crash ~3 seconds after launch (`0xc0000409` / tray icon disappearing):** When the background update check finished with "no update available" (or failed), `RefCell::borrow_mut()` was still held while calling `panel.update(snap.borrow().clone())`, causing a panic. Scoped all three `borrow_mut()` blocks cleanly (`Ok(None)`, `Err`, `InstallFailed`).
+- Added a panic-to-log hook writing to `%APPDATA%\VIAmbience\viambience.log` so any future error is recorded cleanly.
+
+---
+
 # VIAmbience v0.1.0 Beta 2 (`v0.1.0-beta.2`)
 
 Hotfix release fixing **Open Controls** and all system-tray click/menu actions.
