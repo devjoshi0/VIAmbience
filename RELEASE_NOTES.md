@@ -1,3 +1,14 @@
+# VIAmbience v0.1.0 Beta 9 (`v0.1.0-beta.9`)
+
+Wireless 2.4G/Bluetooth connect reliability and linear-light saturation matching for VIA keyboards (including Elecfox **INKY75 `320f:5088`**). ROYUAN (`0x3151` / YUNZII B75 PRO) support is unchanged.
+
+## What's Fixed
+- **2.4G / Bluetooth `sync_on_connect` settle gap (`src/hid.rs`):** Added a short inter-command gap (`60 ms` on 2.4G, `100 ms` on Bluetooth, `0 ms` on USB) between `set_static_mode()`, `set_brightness()`, and `set_color()` so wireless dongles do not drop back-to-back initial setup packets.
+- **Linear-light saturation for VIA HSV (`src/hid.rs`):** Added `srgb_sat_to_linear` inside `ViaHidSink::set_color` so raw VIA keyboards driving linear PWM LEDs match the preview swatch instead of washing out low-saturation colors to pale teal/white.
+- Updated `viambience-probe.exe --test-via-colors` for clean Ch3 diagnostics (`src/bin/probe.rs`).
+
+---
+
 # VIAmbience v0.1.0 Beta 8 (`v0.1.0-beta.8`)
 
 Calmer, more gradual two-stage color transitions and faithful ambient color matching inspired by laptop Adaptive Color (ASUS ROG Flow X16).

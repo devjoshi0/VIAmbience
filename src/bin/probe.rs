@@ -192,6 +192,7 @@ fn main() {
     let include_all = args.iter().any(|a| a == "--all");
     let royuan_only = args.iter().any(|a| a == "--probe-royuan");
     let royuan_stream = args.iter().any(|a| a == "--test-royuan-stream");
+    let via_color_test = args.iter().any(|a| a == "--test-via-colors");
 
     let Some(_guard) = SingleInstanceGuard::try_acquire() else {
         eprintln!(
@@ -210,6 +211,69 @@ fn main() {
 
     if list_only {
         print_hid_list(&api, include_all);
+        return;
+    }
+
+    if via_color_test {
+        let avail = available_via_devices(&api);
+        if avail.is_empty() {
+            println!("No VIA Raw HID interface (0xFF60:0x61) detected.");
+            return;
+        }
+        let cfg = Config::load();
+        for d in &avail {
+            let profile = cfg.via_profile_for(d.vid, d.pid);
+            println!(
+                "=== VIA color test: {} ({:04x}:{:04x}) profile={} ===",
+                d.short_label(),
+                d.vid,
+                d.pid,
+                profile.short_label()
+            );
+            let sink = match ViaHidSink::open_with_profile(&api, d, profile) {
+                Ok(s) => s,
+                Err(e) => {
+                    println!("Open error: {e}");
+                    continue;
+                }
+            };
+            if let Ok(rb) = sink.read_device_state() {
+                println!(
+                    "Initial: Ch{} bri={} fx={} H={} S={}",
+                    rb.channel_id, rb.brightness, rb.effect, rb.hue, rb.sat
+                );
+            }
+            for id in 1..=6u8 {
+                if let Ok(v) = sink.query_value_for(3, id, 400) {
+                    println!("  Ch3 id={id}: {:02X?}", &v[..v.len().min(8)]);
+                }
+            }
+            for id in 1..=4u8 {
+                if let Ok(v) = sink.query_value_for(2, id, 400) {
+                    println!("  Ch2 id={id}: {:02X?}", &v[..v.len().min(8)]);
+                }
+            }
+            // Clean reset on Ch3: speed=0, FX=6 (LIGHT_MODE), bri=8, PURE RED (H=0, S=255)
+            let mut sp0 = [0u8; viambience::hid::VIA_REPORT_LEN];
+            sp0[1] = viambience::hid::VIA_CMD_CUSTOM_SET_VALUE;
+            sp0[2] = 3;
+            sp0[3] = 3;
+            sp0[4] = 0;
+            let _ = sink.write_packet(&sp0);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let _ = sink.write_packet(&viambience::hid::build_set_effect_packet_for(3, 6));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let _ = sink.write_packet(&viambience::hid::build_set_brightness_packet_for(3, 8, 9));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let _ = sink.write_packet(&viambience::hid::build_set_color_packet_for(3, 0, 255));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            println!("  >> Sent clean Ch3: speed=0, FX=6, bri=8, PURE RED (H=0, S=255)");
+            for id in 1..=4u8 {
+                if let Ok(v) = sink.query_value_for(3, id, 400) {
+                    println!("     readback Ch3 id={id}: {:02X?}", &v[..v.len().min(6)]);
+                }
+            }
+        }
         return;
     }
 

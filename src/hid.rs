@@ -2,6 +2,7 @@ use hidapi::{BusType, HidApi, HidDevice};
 use std::ffi::CString;
 use std::time::{Duration, Instant};
 
+use crate::color::srgb_u8_to_linear;
 use crate::config::{Config, ProbeMode, ViaProfile};
 
 pub const VIA_USAGE_PAGE: u16 = 0xFF60;
@@ -329,6 +330,15 @@ pub fn parse_via_get_response(resp: &[u8], expected_value_id: u8) -> Option<&[u8
     parse_via_get_response_for(resp, VIA_CHANNEL_RGB_MATRIX, expected_value_id)
 }
 
+/// Convert sRGB-space HSV saturation (`0..=255`) into linear-light HSV saturation so raw VIA
+/// keyboards (which drive PWM LEDs linearly) match the preview swatch instead of looking washed out.
+#[inline]
+pub fn srgb_sat_to_linear(sat: u8) -> u8 {
+    let min_srgb = 255u8.saturating_sub(sat);
+    let min_lin = srgb_u8_to_linear(min_srgb);
+    ((1.0 - min_lin) * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
 /// Swappable sink trait so alternative RAM-only vendor protocols can replace VIA Raw HID cleanly.
 pub trait KeyboardSink {
     fn transport(&self) -> Transport;
@@ -337,9 +347,20 @@ pub trait KeyboardSink {
     fn set_color(&mut self, hue: u8, sat: u8) -> Result<(), String>;
 
     fn sync_on_connect(&mut self, brightness: u8, hue: u8, sat: u8) -> Result<(), String> {
+        let gap = match self.transport() {
+            Transport::Wireless24g => Duration::from_millis(60),
+            Transport::Bluetooth => Duration::from_millis(100),
+            Transport::Usb | Transport::OpenRgb => Duration::ZERO,
+        };
         self.set_static_mode()?;
+        if !gap.is_zero() {
+            std::thread::sleep(gap);
+        }
         self.set_brightness(brightness)?;
         if sat > 0 {
+            if !gap.is_zero() {
+                std::thread::sleep(gap);
+            }
             self.set_color(hue, sat)?;
         }
         Ok(())
@@ -553,7 +574,12 @@ impl KeyboardSink for ViaHidSink {
     }
 
     fn set_color(&mut self, hue: u8, sat: u8) -> Result<(), String> {
-        self.write_packet(&build_set_color_packet_for(self.profile.channel_id, hue, sat))
+        let lin_sat = srgb_sat_to_linear(sat);
+        self.write_packet(&build_set_color_packet_for(
+            self.profile.channel_id,
+            hue,
+            lin_sat,
+        ))
     }
 }
 
@@ -573,6 +599,14 @@ mod tests {
             path: CString::new(format!("path_{vid:04x}_{pid:04x}")).unwrap(),
             transport,
         }
+    }
+
+    #[test]
+    fn srgb_sat_to_linear_preserves_extremes_and_lifts_midtones() {
+        assert_eq!(srgb_sat_to_linear(0), 0);
+        assert_eq!(srgb_sat_to_linear(255), 255);
+        let mid = srgb_sat_to_linear(70);
+        assert!(mid > 115 && mid < 150, "expected linear lift for S=70, got {mid}");
     }
 
     #[test]
