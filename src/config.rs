@@ -312,13 +312,13 @@ impl AmbienceMode {
                 "Weights saturated colors so bright accents stand out instead of washing to gray."
             }
             Self::Average => {
-                "Even average of all non-black pixels for a calm, neutral screen match."
+                "Averages the most common color on screen so opposite hues do not wash to gray."
             }
             Self::Bottom => {
                 "Samples only the bottom 30% of the screen, ideal for games and horizons."
             }
             Self::Cinema => {
-                "Blends smoothly through RGB between cuts with softer dimming for movies."
+                "Picks the dominant screen color and glides gradually through RGB between cuts."
             }
         }
     }

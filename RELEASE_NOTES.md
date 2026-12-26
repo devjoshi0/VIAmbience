@@ -1,50 +1,22 @@
-# VIAmbience v0.1.0 Beta 9 (`v0.1.0-beta.9`)
-
-Wireless 2.4G/Bluetooth connect reliability and linear-light saturation matching for VIA keyboards (including Elecfox **INKY75 `320f:5088`**). ROYUAN (`0x3151` / YUNZII B75 PRO) support is unchanged.
-
-## What's Fixed
-- **2.4G / Bluetooth `sync_on_connect` settle gap (`src/hid.rs`):** Added a short inter-command gap (`60 ms` on 2.4G, `100 ms` on Bluetooth, `0 ms` on USB) between `set_static_mode()`, `set_brightness()`, and `set_color()` so wireless dongles do not drop back-to-back initial setup packets.
-- **Linear-light saturation for VIA HSV (`src/hid.rs`):** Added `srgb_sat_to_linear` inside `ViaHidSink::set_color` so raw VIA keyboards driving linear PWM LEDs match the preview swatch instead of washing out low-saturation colors to pale teal/white.
-- Updated `viambience-probe.exe --test-via-colors` for clean Ch3 diagnostics (`src/bin/probe.rs`).
-
----
-
-# VIAmbience v0.1.0 Beta 8 (`v0.1.0-beta.8`)
-
-Calmer, more gradual two-stage color transitions and faithful ambient color matching inspired by laptop Adaptive Color (ASUS ROG Flow X16).
-
-## What's Improved
-- **Two-stage critically damped RGB glide (`src/color.rs`):** When `rgb_tween` is active (`Cinema`, `Average`, and `ROYUAN`), colors now pass through two cascaded RGB smoothing stages. Brief flashes and busy multi-color spikes are filtered out before pulling the keyboard, and sustained scene cuts accelerate smoothly from zero velocity instead of snapping.
-- **Faithful screen-matched saturation (`src/color.rs`, `src/config.rs`):**
-  - `Average` uses pure linear-light mean RGB (`vec_s` directly, zero `pixel_mean_s` mixing or `powf` lift).
-  - `Cinema` uses gentle weighting (`0.85 + chroma * 0.30`) and proportional saturation (`vec_s * sat_boost.min(1.12)`) so white, gray, and mixed screens stay soft warm-white or pastel while bold movie scenes stay rich.
-  - Kept `Vivid` and `Bottom` punchier for accent chasing (with softened `s^0.75` boost curve).
-  - Updated defaults: `DEFAULT_SATURATION_BOOST = 1.15`, `DEFAULT_TAU_SECONDS = 1.20`.
-- **Calmer fade presets (`src/panel.rs`, `src/main.rs`):** Updated presets to **Snappy (`0.55s`)**, **Balanced (`1.20s`)**, and **Cinema (`2.20s`)**, with a `2.0s` color floor and `1.50s` brightness fade in `Cinema` mode.
-
----
-
-# VIAmbience v0.1.0 Beta 7 (`v0.1.0-beta.7`)
-
-Linear-light RGB color matching for **ROYUAN (`0x3151`)** keyboards so keycap saturation and hue match the preview swatch in VIAmbience.
-
-## What's Fixed
-- **sRGB-to-linear RGB conversion on `SET_SCREEN_COLOR` (`0x0E`):** Keyboard PWM SMD LEDs are linear whereas the UI swatch is sRGB (gamma ~2.2). Sending raw sRGB lifted lower channels and washed out mid-saturated colors. `hs_to_royuan_linear_rgb` in `src/royuan.rs` now converts through the existing `srgb_u8_to_linear` LUT before brightness scaling and clamps pure white to `0xFAFAFA`.
-- **Removed duplicate warm-hue shift on ROYUAN:** Skipped `calibrate_led_hue` for ROYUAN `0x0E` in `src/main.rs` so oranges and reds match the exact hue shown on the software swatch instead of shifting overly red.
-
----
-
 # VIAmbience v0.1.0 Beta 6 (`v0.1.0-beta.6`)
 
-Smooth, zero-blink, RAM-only RGB streaming on **ROYUAN (`0x3151`)** keyboards including **YUNZII B75 PRO (`3151:4015`, ID `1882`)**.
+Smooth, zero-blink ROYUAN streaming, gradual dominant-color sampling, linear-light saturation matching, and wireless 2.4G/Bluetooth reliability fixes.
 
-## What's Fixed & Improved
-- **Mode 21 (`ScreenSync`) + `SET_SCREEN_COLOR` (`0x0E`) streaming (`src/royuan.rs`):**
-  - Enters lighting **Mode 21** once on connect via `SET_LEDPARAM` (`0x07`) with `flags = self.fixed_flag` (`7` on YUNZII/most boards, `8` on swapped Akko/MonsGeek boards) and `RGB = (8, 8, 8)`. Using `flags = 0` caused `yc500` firmware to lock onto preset color 0 (red) and ignore `0x0E`.
-  - Streams live RAM-only RGB via **`SET_SCREEN_COLOR` (`0x0E`)** with Bit7 checksum at payload byte 7 (`50 ms` min interval, up to `10 Hz` capture by default). Verified live on **YUNZII B75 PRO (`3151:4015`, ID `1882`)**: 160 consecutive `20 Hz` frames, zero dark blink, zero flash writes, and zero `os error 31` stalls.
-  - Scales brightness (`0..=9`) in RGB space inside `0x0E` (including `0, 0, 0` dim-off in Cinema auto-dim) so brightness changes never trigger a renderer-resetting `SET_LEDPARAM` (`0x07`) blink.
-  - Restored full `cfg.capture_fps` (`10 Hz`) capture pacing for ROYUAN keyboards.
-- Updated `viambience-probe.exe --test-royuan-stream` to run a clean Mode 21 + `0x0E` 20 Hz fade test.
+## What's New Since Beta 5
+- **Zero-blink ROYUAN Mode 21 (`ScreenSync`) + `SET_SCREEN_COLOR` (`0x0E`) streaming (`src/royuan.rs`):**
+  - Enters Mode 21 once on connect with `self.fixed_flag` (`7` on YUNZII/most boards, `8` on swapped Akko/MonsGeek boards) and `RGB = (8, 8, 8)`, fixing the `flags = 0` preset-red lock on `yc500` firmware.
+  - Streams live RAM-only RGB via `0x0E` (Bit7 checksum at byte 7, `50 ms` min interval, up to `10 Hz` capture). Verified live on **YUNZII B75 PRO (`3151:4015`, ID `1882`)**: 160/160 consecutive 20 Hz frames, zero dark blink, zero `os error 31` stalls.
+  - Converts sRGB swatch colors through `srgb_u8_to_linear` before brightness scaling (`0..=9`, including `0, 0, 0` dim-off), skips `calibrate_led_hue` for ROYUAN, and clamps pure white to `0xFAFAFA`.
+- **Dominant common-color sampling (`src/color.rs`, `src/config.rs`):**
+  - Uses a 24-bin circular hue histogram with a 3-bin sliding window (plus a neutral bucket for `sat <= 0.14`) to pick the color that shows up **most** on screen, then averages linear RGB *within* that cluster (so 65% blue + 35% orange stays clean blue instead of washing to gray).
+  - Kept `Cinema` / `Average` proportional to the screen (inspired by laptop Adaptive Color), softened `Vivid`/`Bottom` boost curve to `s^0.75`, and updated defaults (`DEFAULT_SATURATION_BOOST = 1.15`, `DEFAULT_TAU_SECONDS = 1.20`).
+- **Two-stage gradual RGB glide & calmer fade presets (`src/color.rs`, `src/panel.rs`, `src/main.rs`):**
+  - Cascaded two-stage RGB smoothing absorbs brief flashes and glides from zero velocity on real cuts in `Cinema`, `Average`, and `ROYUAN`.
+  - Updated presets: **Snappy (`0.55s`)**, **Balanced (`1.20s`)**, **Cinema (`2.20s`)**, with a `2.0s` color floor and `1.50s` brightness fade in `Cinema`.
+- **2.4G / Bluetooth reliability & VIA saturation (`src/hid.rs`):**
+  - Added `sync_on_connect` settle gaps (`60 ms` on 2.4G, `100 ms` on Bluetooth, `0 ms` on USB) so wireless dongles do not drop back-to-back initial setup packets.
+  - Added `srgb_sat_to_linear` in `ViaHidSink::set_color` so raw VIA HSV keyboards (including Elecfox **INKY75 `320f:5088`**) match the preview swatch without pale teal/white washout.
+- Added clean `--test-royuan-stream` and `--test-via-colors` diagnostics in `viambience-probe.exe`.
 
 ---
 

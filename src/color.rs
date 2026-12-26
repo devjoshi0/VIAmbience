@@ -204,6 +204,9 @@ pub fn sample_bgra8_frame_with_mode(
     let region_pixels = width * (y_end.saturating_sub(y_start)).max(1);
     let stride = ((region_pixels as f32 / TARGET_SAMPLES as f32).sqrt().ceil() as usize).max(1);
 
+    const HUE_BINS: usize = 24;
+    const NEUTRAL_SAT_MAX: f32 = 0.14;
+
     let mut r_sum = 0.0_f64;
     let mut g_sum = 0.0_f64;
     let mut b_sum = 0.0_f64;
@@ -212,6 +215,16 @@ pub fn sample_bgra8_frame_with_mode(
     let mut luma_sum = 0.0_f64;
     let mut active_count = 0_usize;
     let mut total_count = 0_usize;
+
+    let mut bin_w = [0.0_f64; HUE_BINS];
+    let mut bin_r = [0.0_f64; HUE_BINS];
+    let mut bin_g = [0.0_f64; HUE_BINS];
+    let mut bin_b = [0.0_f64; HUE_BINS];
+    let mut bin_s = [0.0_f64; HUE_BINS];
+    let mut neu_w = 0.0_f64;
+    let mut neu_r = 0.0_f64;
+    let mut neu_g = 0.0_f64;
+    let mut neu_b = 0.0_f64;
 
     let mut y = y_start;
     while y < y_end {
@@ -235,8 +248,8 @@ pub fn sample_bgra8_frame_with_mode(
                     let px_sat = if max_c > 1e-4 { chroma / max_c } else { 0.0 };
                     let w = match mode {
                         AmbienceMode::Average => 1.0_f64,
-                        // Gentle chroma tie-breaker (matching laptop Adaptive Color) so bright
-                        // visible scenes guide the hue without tiny neon UI icons hijacking it.
+                        // Gentle chroma tie-breaker so the most common visible color wins
+                        // without tiny neon UI icons hijacking it.
                         AmbienceMode::Cinema => (0.85 + chroma * 0.30) as f64,
                         AmbienceMode::Vivid | AmbienceMode::Bottom => {
                             (0.25 + chroma * chroma * 2.0) as f64
@@ -248,6 +261,21 @@ pub fn sample_bgra8_frame_with_mode(
                     sat_sum += px_sat as f64 * w;
                     weight_sum += w;
                     active_count += 1;
+
+                    if px_sat <= NEUTRAL_SAT_MAX {
+                        neu_w += w;
+                        neu_r += r as f64 * w;
+                        neu_g += g as f64 * w;
+                        neu_b += b as f64 * w;
+                    } else {
+                        let (hue_255, _) = rgb_to_hs_255(r_s, g_s, b_s);
+                        let bin = ((hue_255 / 256.0) * HUE_BINS as f32) as usize % HUE_BINS;
+                        bin_w[bin] += w;
+                        bin_r[bin] += r as f64 * w;
+                        bin_g[bin] += g as f64 * w;
+                        bin_b[bin] += b as f64 * w;
+                        bin_s[bin] += px_sat as f64 * w;
+                    }
                 }
             }
             x += stride;
@@ -273,21 +301,53 @@ pub fn sample_bgra8_frame_with_mode(
         };
     }
 
-    let r_avg = linear_to_srgb((r_sum / weight_sum) as f32);
-    let g_avg = linear_to_srgb((g_sum / weight_sum) as f32);
-    let b_avg = linear_to_srgb((b_sum / weight_sum) as f32);
+    // Find the most common color cluster using a 3-bin circular window so colors near a
+    // bin boundary never split in half, then average the linear RGB *within* that cluster.
+    let mut best_bin = 0usize;
+    let mut best_score = 0.0_f64;
+    for i in 0..HUE_BINS {
+        let prev = (i + HUE_BINS - 1) % HUE_BINS;
+        let next = (i + 1) % HUE_BINS;
+        let score = bin_w[prev] + bin_w[i] + bin_w[next];
+        if score > best_score {
+            best_score = score;
+            best_bin = i;
+        }
+    }
+
+    let (use_r, use_g, use_b, use_s) = if best_score > 1e-9 && best_score >= neu_w {
+        let prev = (best_bin + HUE_BINS - 1) % HUE_BINS;
+        let next = (best_bin + 1) % HUE_BINS;
+        let cw = bin_w[prev] + bin_w[best_bin] + bin_w[next];
+        (
+            (bin_r[prev] + bin_r[best_bin] + bin_r[next]) / cw,
+            (bin_g[prev] + bin_g[best_bin] + bin_g[next]) / cw,
+            (bin_b[prev] + bin_b[best_bin] + bin_b[next]) / cw,
+            (bin_s[prev] + bin_s[best_bin] + bin_s[next]) / cw,
+        )
+    } else if neu_w > 1e-9 {
+        (neu_r / neu_w, neu_g / neu_w, neu_b / neu_w, sat_sum / weight_sum)
+    } else {
+        (
+            r_sum / weight_sum,
+            g_sum / weight_sum,
+            b_sum / weight_sum,
+            sat_sum / weight_sum,
+        )
+    };
+
+    let r_avg = linear_to_srgb(use_r as f32);
+    let g_avg = linear_to_srgb(use_g as f32);
+    let b_avg = linear_to_srgb(use_b as f32);
     let (h, vec_s) = rgb_to_hs_255(r_avg, g_avg, b_avg);
-    // Measure the screen's overall weighted pixel saturation (not only the diluted vector
-    // average) so vivid orange/red/blue elements keep their true saturation instead of turning
-    // pastel yellow/white.
-    let pixel_mean_s = ((sat_sum / weight_sum) as f32 * 255.0).clamp(0.0, 255.0);
+    let cluster_mean_s = (use_s as f32 * 255.0).clamp(0.0, 255.0);
     let s_out = match mode {
-        // Pure linear-light consensus (matches screen & laptop Adaptive Color):
-        // calm/mixed screens stay soft pastel or warm white; bold scenes stay rich.
+        // Pure average within the most common color cluster on screen (no gray mud from
+        // averaging opposing colors together).
         AmbienceMode::Average => vec_s.clamp(0.0, 255.0),
         AmbienceMode::Cinema => (vec_s * sat_boost.min(1.12)).clamp(0.0, 255.0),
         AmbienceMode::Vivid | AmbienceMode::Bottom => {
-            let blended_s = vec_s * 0.55 + pixel_mean_s * 0.45;
+            let blended_s = vec_s * 0.65 + cluster_mean_s * 0.35;
             boost_led_saturation(blended_s, sat_boost)
         }
     };
@@ -716,19 +776,21 @@ mod tests {
     }
 
     #[test]
-    fn mixed_opposing_colors_stay_calm_in_cinema_mode() {
+    fn dominant_common_color_wins_without_gray_washout() {
         let w = 64;
         let h = 64;
+        // 65% pure blue + 35% pure orange (naive RGB average turns muddy gray!).
         let buf = make_frame(w, h, |y| {
-            if y % 2 == 0 {
-                [0, 0, 255, 255] // pure red
+            if y < 42 {
+                [255, 0, 0, 255] // blue BGRA
             } else {
-                [255, 255, 0, 255] // pure cyan
+                [0, 128, 255, 255] // orange BGRA
             }
         });
         let stats = sample_bgra8_frame_with_mode(&buf, w, h, w * 4, AmbienceMode::Cinema, 1.15);
-        let (_, sat) = stats.target_hs.unwrap();
-        assert!(sat < 20.0, "expected near-neutral mixed ambient color, got {sat}");
+        let (hue, sat) = stats.target_hs.unwrap();
+        assert!((hue - 170.0).abs() < 12.0, "expected dominant blue (~170), got {hue}");
+        assert!(sat > 230.0, "expected rich dominant blue without gray cancellation, got {sat}");
     }
 
     #[test]
