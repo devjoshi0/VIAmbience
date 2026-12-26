@@ -1,0 +1,42 @@
+# VIAmbience v0.1.0 Beta (`v0.1.0-beta.1`)
+
+Lightweight Windows system-tray app in Rust for calm, screen-synced ambient RGB lighting on **VIA-compatible mechanical keyboards** (wired USB, 2.4 GHz dongle, and Bluetooth).
+
+> **Beta notice:** This is the first public beta (`0.1.0-beta.1`). Wired USB and 2.4 GHz dongles exposing standard VIA Raw HID (`0xFF60:0x61`) are supported out of the box. Bluetooth works for keyboards whose firmware exposes `0xFF60:0x61` over Bluetooth (some tri-mode boards disable VIA in Bluetooth mode).
+
+## Download
+- **`VIAmbience.exe`** - Single portable Windows executable (tray-only, no installer, no console window).
+- **`viambience-probe.exe`** *(optional)* - CLI helper for listing VIA Raw HID interfaces (`--list-hid`, `--all`).
+
+## Quick Setup
+1. Run `VIAmbience.exe` (it starts silently in the Windows system tray; pass `--show` to open controls on launch).
+2. Connect your VIA-compatible keyboard over **wired USB**, **2.4 GHz dongle**, or **Bluetooth**.
+3. Left-click the tray ring icon. VIAmbience automatically detects the transport and runs a **read-only connection self-test** (`0x08` GET, zero writes).
+4. Click **Test Color (Teal)**, power-cycle the keyboard, and click **Reverted (Safe)** or **Persisted (Flash)** to save the per-`VID:PID` safety verdict. Once verified RAM-only, live ambient lighting unlocks automatically.
+
+## Highlights
+- **Universal VIA discovery** across any vendor exposing Raw HID (`0xFF60:0x61`), with automatic detection of wired USB, 2.4 GHz dongles, and Bluetooth (Classic HID and BLE HOGP).
+- **Automatic transport pacing** to protect battery and radio stability:
+  - USB: up to `10 Hz`
+  - 2.4 GHz: up to `3 Hz` (`6 Hz` in Cinema mode)
+  - Bluetooth: up to `2 Hz` (`3 Hz` in Cinema mode)
+  - Preference when multiple links tie: **USB > 2.4G > Bluetooth**
+- **EEPROM/flash safety gate:** Never sends `id_custom_save` (`0x09`) during runtime streaming and blocks continuous writes until verified per `VID:PID`.
+- **Flicker-free compact panel:** Double-buffered rendering, cached GDI fonts, zero background polling when hidden, and an inline hover description bar explaining `Screen Ambience`, `Vivid`, `Average`, `Bottom`, `Cinema`, `Auto-Dim`, `Snappy`, `Balanced`, `Cinema` fade, `Monitor`, `Brightness`, and `Run on Startup`.
+- **Run on Startup toggle** in both the right-click tray menu and the controls panel (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`).
+- **Minimal footprint:** Persistent `32x18` GDI capture buffer, 256-entry sRGB LUT, `WM_DEVICECHANGE` hot-plug detection, zero D3D11/DXGI DLLs imported by default, and rotating 256 KB log file.
+
+## Config & Logs
+- Config: `%APPDATA%\VIAmbience\config.toml`
+- Log: `%APPDATA%\VIAmbience\viambience.log`
+
+## Optional DXGI Build (HDR / Exclusive Fullscreen)
+```powershell
+cargo build --release --features dxgi-capture
+```
+Then set `capture_backend = "dxgi"` in `%APPDATA%\VIAmbience\config.toml`.
+
+## Known Beta Limitations
+- Windows 10/11 (x64) only; binary is unsigned (Windows SmartScreen may prompt once on first run).
+- DRM-protected video playback (some browser streaming apps) renders black frames during screen capture.
+- Keyboards that do not expose `0xFF60:0x61` in Bluetooth mode must use 2.4 GHz or wired USB.

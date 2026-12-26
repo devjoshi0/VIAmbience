@@ -1,0 +1,1405 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use hidapi::HidApi;
+#[cfg(feature = "dxgi-capture")]
+use viambience::capture::DxgiCapturer;
+use viambience::capture::{enumerate_monitors, CaptureError, GdiCapturer, MonitorInfo};
+use viambience::color::{
+    calibrate_led_hue, compute_auto_brightness, AmbientSmoother, CINEMA_DEADBAND_HUE,
+    CINEMA_DEADBAND_SAT, DEADBAND_HUE, DEADBAND_SAT, FLASH_SAFE_DEADBAND_HUE,
+    FLASH_SAFE_DEADBAND_SAT,
+};
+use viambience::config::{AmbienceMode, CaptureBackend, Config, ProbeMode, ProbeRecord};
+use viambience::hid::{
+    available_via_devices, select_preferred_device, HidCandidate, KeyboardSink, Transport,
+    ViaHidSink,
+};
+use viambience::log_util::log_line;
+use viambience::mutex::SingleInstanceGuard;
+use viambience::panel::{CompactPanel, PanelAction, PanelSnapshot};
+use viambience::startup::{is_run_on_startup_enabled, set_run_on_startup};
+use viambience::tray::{
+    TrayIconKind, TrayState, MENU_ID_OPEN_PANEL, MENU_ID_PAUSE, MENU_ID_QUIT,
+    MENU_ID_REFRESH_MONITORS, MENU_ID_STARTUP, MENU_PREFIX_BRIGHTNESS, MENU_PREFIX_MONITOR,
+};
+use tray_icon::menu::MenuEvent;
+use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
+use windows::core::w;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, PostMessageW, PostQuitMessage,
+    RegisterClassW, RegisterWindowMessageW, TranslateMessage, MSG, WM_APP, WM_DISPLAYCHANGE,
+    WM_QUIT, WNDCLASSW, WS_POPUP,
+};
+
+const WM_WORKER_EVENT: u32 = WM_APP + 1;
+const WM_TRAY_MENU_EVENT: u32 = WM_APP + 2;
+const WM_TRAY_ICON_EVENT: u32 = WM_APP + 3;
+const WM_PANEL_ACTION: u32 = WM_APP + 4;
+const WM_DEVICECHANGE: u32 = 0x0219;
+const WM_DEVICE_CHANGED: u32 = WM_APP + 5;
+
+#[derive(Debug, Clone)]
+enum WorkerCommand {
+    TestConnection,
+    TestColorTeal,
+    SaveVerdict(ProbeMode),
+    ClearVerdictHold,
+    RescanDevices,
+}
+
+#[derive(Debug, Clone)]
+struct SharedState {
+    config: Config,
+    paused: bool,
+    quit: bool,
+    monitor_dirty: bool,
+    brightness_dirty: bool,
+}
+
+#[derive(Debug, Clone)]
+enum UiUpdate {
+    Status {
+        text: String,
+        kind: TrayIconKind,
+        connected: bool,
+        device_name: String,
+        transport_label: String,
+        probe_mode: ProbeMode,
+        flash_safe_active: bool,
+        flash_min_interval_s: u64,
+    },
+    PreviewHs {
+        hue: u8,
+        sat: u8,
+        live_brightness: u8,
+    },
+    LastSent {
+        text: String,
+    },
+    TestResult {
+        message: String,
+        ok: Option<bool>,
+        awaiting_verdict: bool,
+    },
+}
+
+fn wake(hwnd_raw: usize, msg: u32) {
+    if hwnd_raw != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(hwnd_raw as *mut _)), msg, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_DEVICECHANGE {
+        let _ = PostMessageW(Some(hwnd), WM_DEVICE_CHANGED, WPARAM(0), LPARAM(0));
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+fn create_hidden_popup_window() -> Result<HWND, String> {
+    let hinstance = unsafe { GetModuleHandleW(None) }
+        .map_err(|e| format!("GetModuleHandleW failed: {e}"))?;
+    let class_name = w!("VIAmbienceHiddenWindow");
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(wnd_proc),
+        hInstance: hinstance.into(),
+        lpszClassName: class_name,
+        ..Default::default()
+    };
+    unsafe { RegisterClassW(&wc) };
+
+    // Top-level WS_POPUP (never shown) receives both WM_DISPLAYCHANGE and TaskbarCreated.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            Default::default(),
+            class_name,
+            w!("VIAmbience"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(hinstance.into()),
+            None,
+        )
+    }
+    .map_err(|e| format!("CreateWindowExW failed: {e}"))?;
+    Ok(hwnd)
+}
+
+fn next_backoff(current: Duration) -> Duration {
+    match current.as_secs() {
+        0 | 1 => Duration::from_secs(2),
+        _ => Duration::from_secs(5),
+    }
+}
+
+fn active_monitor_label(monitors: &[MonitorInfo], active_id: &str) -> String {
+    if monitors.is_empty() {
+        return "No monitor".into();
+    }
+    if !active_id.is_empty() {
+        if let Some(m) = monitors.iter().find(|m| m.id == active_id) {
+            return m.menu_label();
+        }
+    }
+    monitors
+        .iter()
+        .find(|m| m.is_primary)
+        .or_else(|| monitors.first())
+        .map(|m| m.menu_label())
+        .unwrap_or_else(|| "Primary".into())
+}
+
+fn worker_loop(
+    shared: Arc<(Mutex<SharedState>, Condvar)>,
+    cmd_rx: Receiver<WorkerCommand>,
+    ui_tx: Sender<UiUpdate>,
+    hwnd_raw: usize,
+) {
+    let mut last_status_key = String::new();
+    let mut send_status = |text: String,
+                           kind: TrayIconKind,
+                           connected: bool,
+                           device_name: String,
+                           label: String,
+                           mode: ProbeMode,
+                           flash_safe_active: bool,
+                           flash_min_interval_s: u64| {
+        let key = format!(
+            "{text}|{kind:?}|{connected}|{device_name}|{label}|{mode:?}|{flash_safe_active}|{flash_min_interval_s}"
+        );
+        if key != last_status_key {
+            last_status_key = key;
+            let _ = ui_tx.send(UiUpdate::Status {
+                text,
+                kind,
+                connected,
+                device_name,
+                transport_label: label,
+                probe_mode: mode,
+                flash_safe_active,
+                flash_min_interval_s,
+            });
+            wake(hwnd_raw, WM_WORKER_EVENT);
+        }
+    };
+
+    let mut api = match HidApi::new() {
+        Ok(a) => a,
+        Err(e) => {
+            log_line("hid", &format!("HidApi::new failed: {e}"));
+            send_status(
+                "HID init failed".into(),
+                TrayIconKind::Disconnected,
+                false,
+                "VIA Keyboard".into(),
+                "None".into(),
+                ProbeMode::Unverified,
+                false,
+                10,
+            );
+            return;
+        }
+    };
+
+    let mut sink: Option<Box<dyn KeyboardSink>> = None;
+    let mut active_device: Option<HidCandidate> = None;
+    let mut active_flash_safe = false;
+    let mut last_seen_device: Option<HidCandidate> = None;
+    let mut last_auto_tested_key: Option<(u16, u16, Transport)> = None;
+    let mut verdict_hold = false;
+
+    let mut gdi_capturer: Option<GdiCapturer> = None;
+    #[cfg(feature = "dxgi-capture")]
+    let mut dxgi_capturer: Option<DxgiCapturer> = None;
+    let mut active_backend: Option<CaptureBackend> = None;
+    #[cfg(feature = "dxgi-capture")]
+    let mut last_dxgi_retry_at: Option<Instant> = None;
+
+    let mut smoother = AmbientSmoother::new();
+    let mut backoff = Duration::from_secs(1);
+    let mut last_retry_at: Option<Instant> = None;
+    let mut last_send_at: Option<Instant> = None;
+    let mut last_preview_at = Instant::now();
+    let mut last_preview_val: Option<(u8, u8, u8)> = None;
+    let mut last_tick_at = Instant::now();
+    let mut last_brightness_send_at: Option<Instant> = None;
+    let mut last_stats: Option<viambience::color::SampleStats> = None;
+    let mut pending_color: Option<viambience::color::HsColor> = None;
+    let mut active_brightness = 5u8;
+
+    loop {
+        // Drain interactive UI test commands promptly (even while ambience is OFF/paused).
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if matches!(cmd, WorkerCommand::ClearVerdictHold) {
+                verdict_hold = false;
+                last_retry_at = None;
+                continue;
+            }
+            if matches!(cmd, WorkerCommand::RescanDevices) {
+                last_retry_at = None;
+                last_auto_tested_key = None;
+                backoff = Duration::from_secs(1);
+                continue;
+            }
+
+            let _ = api.refresh_devices();
+            let avail = available_via_devices(&api);
+            let live_cfg = shared.0.lock().unwrap().config.clone();
+            let selected = select_preferred_device(&avail, &live_cfg);
+
+            match cmd {
+                WorkerCommand::TestConnection => {
+                    verdict_hold = false;
+                    // Drop active sink first so Windows HID never splits 0x08 replies across handles.
+                    sink = None;
+                    active_device = None;
+                    let Some((dev, mode)) = selected else {
+                        log_line("test", "TestConnection: no VIA Raw HID interface found");
+                        let _ = ui_tx.send(UiUpdate::TestResult {
+                            message:
+                                "No VIA keyboard (0xFF60:0x61) found. Check USB, 2.4G dongle, or Bluetooth."
+                                    .into(),
+                            ok: Some(false),
+                            awaiting_verdict: false,
+                        });
+                        wake(hwnd_raw, WM_WORKER_EVENT);
+                        continue;
+                    };
+                    last_seen_device = Some(dev.clone());
+                    match ViaHidSink::open_candidate(&api, &dev).and_then(|s| s.read_device_state())
+                    {
+                        Ok(rb) => {
+                            let msg = format!(
+                                "OK ({} {}) - Bright {}  FX {}  H {}  S {}",
+                                rb.name,
+                                rb.transport.label(),
+                                rb.brightness,
+                                rb.effect,
+                                rb.hue,
+                                rb.sat
+                            );
+                            log_line("test", &format!("TestConnection: {msg}"));
+                            send_status(
+                                format!("Connected: {} {}", rb.name, rb.transport.label()),
+                                if mode == ProbeMode::RamOnly {
+                                    TrayIconKind::Connected
+                                } else {
+                                    TrayIconKind::Blocked
+                                },
+                                true,
+                                rb.name,
+                                rb.transport.label().into(),
+                                mode,
+                                live_cfg.allow_flash_safe_mode && mode == ProbeMode::FlashWrite,
+                                live_cfg.flash_min_interval_s,
+                            );
+                            let _ = ui_tx.send(UiUpdate::TestResult {
+                                message: msg,
+                                ok: Some(true),
+                                awaiting_verdict: false,
+                            });
+                            let _ = ui_tx.send(UiUpdate::PreviewHs {
+                                hue: rb.hue,
+                                sat: rb.sat,
+                                live_brightness: rb.brightness,
+                            });
+                        }
+                        Err(e) => {
+                            log_line("test", &format!("TestConnection failed: {e}"));
+                            let _ = ui_tx.send(UiUpdate::TestResult {
+                                message: format!("Keyboard offline/no reply: {e}"),
+                                ok: Some(false),
+                                awaiting_verdict: false,
+                            });
+                        }
+                    }
+                    last_retry_at = None;
+                    wake(hwnd_raw, WM_WORKER_EVENT);
+                }
+                WorkerCommand::TestColorTeal => {
+                    let Some((dev, _)) = selected else {
+                        let _ = ui_tx.send(UiUpdate::TestResult {
+                            message: "No VIA keyboard connected to test.".into(),
+                            ok: Some(false),
+                            awaiting_verdict: false,
+                        });
+                        wake(hwnd_raw, WM_WORKER_EVENT);
+                        continue;
+                    };
+                    // Hold streaming while awaiting the user's power-cycle verdict so teal stays visible.
+                    sink = None;
+                    active_device = None;
+                    verdict_hold = true;
+                    last_seen_device = Some(dev.clone());
+                    match ViaHidSink::open_candidate(&api, &dev).and_then(|mut s| {
+                        s.set_static_mode()?;
+                        s.set_color(128, 255)
+                    }) {
+                        Ok(()) => {
+                            let _ = ui_tx.send(UiUpdate::PreviewHs {
+                                hue: 128,
+                                sat: 255,
+                                live_brightness: active_brightness,
+                            });
+                            let _ = ui_tx.send(UiUpdate::TestResult {
+                                message: format!(
+                                    "Sent teal ({}). Power-cycle keyboard, then pick below:",
+                                    dev.short_label()
+                                ),
+                                ok: None,
+                                awaiting_verdict: true,
+                            });
+                        }
+                        Err(e) => {
+                            verdict_hold = false;
+                            let _ = ui_tx.send(UiUpdate::TestResult {
+                                message: format!("Color test failed: {e}"),
+                                ok: Some(false),
+                                awaiting_verdict: false,
+                            });
+                        }
+                    }
+                    wake(hwnd_raw, WM_WORKER_EVENT);
+                }
+                WorkerCommand::SaveVerdict(mode) => {
+                    let target = selected
+                        .map(|(d, _)| d)
+                        .or_else(|| last_seen_device.clone());
+                    let Some(dev) = target else {
+                        let _ = ui_tx.send(UiUpdate::TestResult {
+                            message: "Reconnect keyboard before saving verdict.".into(),
+                            ok: Some(false),
+                            awaiting_verdict: false,
+                        });
+                        wake(hwnd_raw, WM_WORKER_EVENT);
+                        continue;
+                    };
+                    let ts = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    {
+                        let mut guard = shared.0.lock().unwrap();
+                        guard.config.set_probe_record(
+                            dev.vid,
+                            dev.pid,
+                            ProbeRecord {
+                                mode,
+                                verified_at: format!("unix:{ts}"),
+                                firmware_note: "ui-probe".into(),
+                            },
+                        );
+                        let _ = guard.config.save();
+                    }
+                    verdict_hold = false;
+                    last_retry_at = None;
+                    let (msg, ok) = match mode {
+                        ProbeMode::RamOnly => (
+                            format!("Saved {} as RAM-only. Ambience unlocked.", dev.short_label()),
+                            Some(true),
+                        ),
+                        _ => (
+                            format!(
+                                "Saved {} as flash-write. Streaming stays blocked.",
+                                dev.short_label()
+                            ),
+                            Some(false),
+                        ),
+                    };
+                    log_line("probe", &msg);
+                    let _ = ui_tx.send(UiUpdate::TestResult {
+                        message: msg,
+                        ok,
+                        awaiting_verdict: false,
+                    });
+                    wake(hwnd_raw, WM_WORKER_EVENT);
+                }
+                WorkerCommand::ClearVerdictHold | WorkerCommand::RescanDevices => {}
+            }
+        }
+
+        let (cfg, paused, quit, monitor_dirty, brightness_dirty) = {
+            let (lock, cvar) = &*shared;
+            let mut guard = lock.lock().unwrap();
+            let inactive = guard.paused || !guard.config.ambience_enabled || verdict_hold;
+            if inactive && !guard.quit {
+                gdi_capturer = None;
+                #[cfg(feature = "dxgi-capture")]
+                {
+                    dxgi_capturer = None;
+                }
+                active_backend = None;
+                let status_str = if verdict_hold {
+                    "Awaiting safety test verdict"
+                } else if guard.paused {
+                    "Paused"
+                } else {
+                    "Ambience Off"
+                };
+                let probe_mode = last_seen_device
+                    .as_ref()
+                    .map(|d| guard.config.probe_mode(d.vid, d.pid))
+                    .unwrap_or(ProbeMode::Unverified);
+                let d_name = last_seen_device
+                    .as_ref()
+                    .map(|d| d.display_name())
+                    .unwrap_or_else(|| "VIA Keyboard".into());
+                let t_label = last_seen_device
+                    .as_ref()
+                    .map(|d| d.transport.label().to_string())
+                    .unwrap_or_else(|| "None".into());
+                let fs_active =
+                    guard.config.allow_flash_safe_mode && probe_mode == ProbeMode::FlashWrite;
+                let fs_interval = guard.config.flash_min_interval_s;
+                drop(guard);
+                send_status(
+                    status_str.into(),
+                    TrayIconKind::Paused,
+                    last_seen_device.is_some(),
+                    d_name,
+                    t_label,
+                    probe_mode,
+                    fs_active,
+                    fs_interval,
+                );
+                let guard = lock.lock().unwrap();
+                let (guard, _) = cvar
+                    .wait_timeout(guard, Duration::from_millis(120))
+                    .unwrap();
+                last_tick_at = Instant::now();
+                let mon_d = guard.monitor_dirty;
+                let bri_d = guard.brightness_dirty;
+                (guard.config.clone(), guard.paused, guard.quit, mon_d, bri_d)
+            } else {
+                let mon_d = guard.monitor_dirty;
+                let bri_d = guard.brightness_dirty;
+                guard.monitor_dirty = false;
+                guard.brightness_dirty = false;
+                (guard.config.clone(), guard.paused, guard.quit, mon_d, bri_d)
+            }
+        };
+
+        if quit {
+            log_line("app", "worker exiting cleanly");
+            return;
+        }
+        if paused || !cfg.ambience_enabled || verdict_hold {
+            continue;
+        }
+
+        if monitor_dirty || active_backend != Some(cfg.capture_backend) {
+            gdi_capturer = None;
+            #[cfg(feature = "dxgi-capture")]
+            {
+                dxgi_capturer = None;
+            }
+            active_backend = Some(cfg.capture_backend);
+            last_stats = None;
+            pending_color = None;
+        }
+
+        // Instant rescan happens on WM_DEVICECHANGE; while connected with no hardware event,
+        // only run a slow safety check every 15s instead of hammering SetupAPI every 2s.
+        let scan_interval = if sink.is_some() {
+            Duration::from_secs(15)
+        } else {
+            backoff
+        };
+        let should_scan_hid = last_retry_at
+            .map(|t| t.elapsed() >= scan_interval)
+            .unwrap_or(true);
+
+        if should_scan_hid {
+            last_retry_at = Some(Instant::now());
+            let _ = api.refresh_devices();
+            let avail = available_via_devices(&api);
+
+            match select_preferred_device(&avail, &cfg) {
+                None => {
+                    sink = None;
+                    active_device = None;
+                    active_flash_safe = false;
+                    last_seen_device = None;
+                    last_auto_tested_key = None;
+                    send_status(
+                        "Disconnected".into(),
+                        TrayIconKind::Disconnected,
+                        false,
+                        "VIA Keyboard".into(),
+                        "None".into(),
+                        ProbeMode::Unverified,
+                        false,
+                        cfg.flash_min_interval_s,
+                    );
+                    let _ = ui_tx.send(UiUpdate::TestResult {
+                        message: "Plug in USB, connect a 2.4G dongle, or pair Bluetooth. (Some keyboards disable VIA on Bluetooth.)".into(),
+                        ok: None,
+                        awaiting_verdict: false,
+                    });
+                    wake(hwnd_raw, WM_WORKER_EVENT);
+                    backoff = next_backoff(backoff);
+                }
+                Some((chosen, mode))
+                    if mode == ProbeMode::RamOnly
+                        || (mode == ProbeMode::FlashWrite && cfg.allow_flash_safe_mode) =>
+                {
+                    let is_flash_safe = mode == ProbeMode::FlashWrite;
+                    last_seen_device = Some(chosen.clone());
+                    let same_device = active_device
+                        .as_ref()
+                        .map(|d| d.vid == chosen.vid && d.pid == chosen.pid && d.path == chosen.path)
+                        .unwrap_or(false);
+                    if !same_device || sink.is_none() || active_flash_safe != is_flash_safe {
+                        match ViaHidSink::open_candidate(&api, &chosen) {
+                            Ok(new_sink) => match new_sink.read_device_state() {
+                                Err(e) => {
+                                    log_line(
+                                        "hid",
+                                        &format!(
+                                            "{} open, keyboard did not reply to 0x08: {e}",
+                                            chosen.short_label()
+                                        ),
+                                    );
+                                    sink = None;
+                                    active_device = None;
+                                    active_flash_safe = false;
+                                    send_status(
+                                        format!("{} offline (no reply)", chosen.short_label()),
+                                        TrayIconKind::Disconnected,
+                                        false,
+                                        chosen.display_name(),
+                                        chosen.transport.label().into(),
+                                        mode,
+                                        false,
+                                        cfg.flash_min_interval_s,
+                                    );
+                                    backoff = next_backoff(backoff);
+                                }
+                                Ok(rb) => {
+                                    let mut new_sink = new_sink;
+                                    smoother.clear_last_sent();
+                                    let cur = smoother.current_hs();
+                                    if let Err(e) =
+                                        new_sink.sync_on_connect(cfg.brightness, cur.hue, cur.sat)
+                                    {
+                                        log_line("hid", &format!("sync_on_connect failed: {e}"));
+                                        sink = None;
+                                        active_device = None;
+                                        active_flash_safe = false;
+                                        send_status(
+                                            "Disconnected".into(),
+                                            TrayIconKind::Disconnected,
+                                            false,
+                                            "VIA Keyboard".into(),
+                                            "None".into(),
+                                            ProbeMode::Unverified,
+                                            false,
+                                            cfg.flash_min_interval_s,
+                                        );
+                                        backoff = next_backoff(backoff);
+                                    } else {
+                                        log_line(
+                                            "hid",
+                                            &format!(
+                                                "verified {} {:04x}:{:04x} (prev bri={} fx={} H={} S={}), mode={}",
+                                                chosen.short_label(),
+                                                chosen.vid,
+                                                chosen.pid,
+                                                rb.brightness,
+                                                rb.effect,
+                                                rb.hue,
+                                                rb.sat,
+                                                if is_flash_safe {
+                                                    "flash_safe"
+                                                } else {
+                                                    "ram_only"
+                                                }
+                                            ),
+                                        );
+                                        active_brightness = cfg.brightness;
+                                        active_device = Some(chosen.clone());
+                                        active_flash_safe = is_flash_safe;
+                                        sink = Some(Box::new(new_sink));
+                                        backoff = Duration::from_secs(1);
+                                        last_send_at = Some(Instant::now());
+                                        let text = if is_flash_safe {
+                                            format!(
+                                                "{} (Flash-Safe {}s)",
+                                                chosen.short_label(),
+                                                cfg.flash_min_interval_s
+                                            )
+                                        } else {
+                                            match chosen.transport {
+                                                Transport::Usb => {
+                                                    format!("Connected: {}", chosen.short_label())
+                                                }
+                                                Transport::Wireless24g => format!(
+                                                    "Connected: {} (3 Hz)",
+                                                    chosen.short_label()
+                                                ),
+                                                Transport::Bluetooth => format!(
+                                                    "Connected: {} (2 Hz)",
+                                                    chosen.short_label()
+                                                ),
+                                            }
+                                        };
+                                        send_status(
+                                            text,
+                                            TrayIconKind::Connected,
+                                            true,
+                                            chosen.display_name(),
+                                            chosen.transport.label().into(),
+                                            mode,
+                                            is_flash_safe,
+                                            cfg.flash_min_interval_s,
+                                        );
+                                    }
+                                }
+                            },
+                            Err(e) => {
+                                log_line("hid", &e);
+                                sink = None;
+                                active_device = None;
+                                active_flash_safe = false;
+                                send_status(
+                                    "Disconnected".into(),
+                                    TrayIconKind::Disconnected,
+                                    false,
+                                    "VIA Keyboard".into(),
+                                    "None".into(),
+                                    ProbeMode::Unverified,
+                                    false,
+                                    cfg.flash_min_interval_s,
+                                );
+                                backoff = next_backoff(backoff);
+                            }
+                        }
+                    }
+                }
+                Some((chosen, mode)) => {
+                    // Safety gate: block ALL 0x07 HID writes unless ram_only or flash-safe opted in.
+                    // Automatically run a read-only 0x08 self-test once per detected keyboard/transport
+                    // so first-time setup requires zero guesswork.
+                    let key = (chosen.vid, chosen.pid, chosen.transport);
+                    last_seen_device = Some(chosen.clone());
+                    sink = None;
+                    active_device = None;
+                    active_flash_safe = false;
+                    send_status(
+                        format!(
+                            "Setup needed: {} ({})",
+                            chosen.short_label(),
+                            mode.as_str()
+                        ),
+                        TrayIconKind::Blocked,
+                        true,
+                        chosen.display_name(),
+                        chosen.transport.label().into(),
+                        mode,
+                        false,
+                        cfg.flash_min_interval_s,
+                    );
+                    if last_auto_tested_key != Some(key) {
+                        last_auto_tested_key = Some(key);
+                        match ViaHidSink::open_candidate(&api, &chosen)
+                            .and_then(|s| s.read_device_state())
+                        {
+                            Ok(rb) => {
+                                let msg = format!(
+                                    "Step 1 OK ({} {}) - Bright {} FX {} H {} S {}. Click Test Color (Teal) to finish.",
+                                    rb.name,
+                                    rb.transport.label(),
+                                    rb.brightness,
+                                    rb.effect,
+                                    rb.hue,
+                                    rb.sat
+                                );
+                                log_line("setup", &msg);
+                                let _ = ui_tx.send(UiUpdate::PreviewHs {
+                                    hue: rb.hue,
+                                    sat: rb.sat,
+                                    live_brightness: rb.brightness,
+                                });
+                                let _ = ui_tx.send(UiUpdate::TestResult {
+                                    message: msg,
+                                    ok: Some(true),
+                                    awaiting_verdict: false,
+                                });
+                            }
+                            Err(e) => {
+                                log_line("setup", &format!("auto-test waiting on {}: {e}", chosen.short_label()));
+                                let _ = ui_tx.send(UiUpdate::TestResult {
+                                    message: format!(
+                                        "Detected {}, waiting for reply. Wake keyboard or click Test Connection.",
+                                        chosen.short_label()
+                                    ),
+                                    ok: Some(false),
+                                    awaiting_verdict: false,
+                                });
+                            }
+                        }
+                        wake(hwnd_raw, WM_WORKER_EVENT);
+                    }
+                    backoff = next_backoff(backoff);
+                }
+            }
+        }
+
+        // Skip screen capture completely while no keyboard is actively unlocked for streaming
+        // (cuts idle CPU to near 0% when disconnected or waiting on first-run setup).
+        let is_streaming = sink.is_some() && active_device.is_some();
+        if !is_streaming {
+            gdi_capturer = None;
+            #[cfg(feature = "dxgi-capture")]
+            {
+                dxgi_capturer = None;
+            }
+            thread::sleep(Duration::from_millis(250));
+            continue;
+        }
+
+        // Pace capture FPS to what the active transport can actually send.
+        let is_cinema = cfg.ambience_mode == AmbienceMode::Cinema;
+        let active_transport = active_device
+            .as_ref()
+            .map(|d| d.transport)
+            .unwrap_or(Transport::Usb);
+        let eff_fps = match active_transport {
+            Transport::Usb => cfg.capture_fps,
+            Transport::Wireless24g => cfg.capture_fps.min(if is_cinema { 6 } else { 3 }),
+            Transport::Bluetooth => cfg.capture_fps.min(if is_cinema { 3 } else { 2 }),
+        }
+        .max(1);
+        let frame_period = Duration::from_secs_f64(1.0 / eff_fps as f64);
+        let tick_start = Instant::now();
+        let dt_s = tick_start
+            .duration_since(last_tick_at)
+            .as_secs_f32()
+            .clamp(0.001, 1.0);
+        last_tick_at = tick_start;
+
+        let fresh_stats = match cfg.capture_backend {
+            CaptureBackend::Gdi => {
+                if gdi_capturer.is_none() {
+                    match GdiCapturer::open(&cfg.monitor_id) {
+                        Ok(c) => gdi_capturer = Some(c),
+                        Err(CaptureError::NoMonitor) => {
+                            send_status(
+                                "No monitor available".into(),
+                                TrayIconKind::Disconnected,
+                                last_seen_device.is_some(),
+                                last_seen_device
+                                    .as_ref()
+                                    .map(|d| d.display_name())
+                                    .unwrap_or_else(|| "VIA Keyboard".into()),
+                                last_seen_device
+                                    .as_ref()
+                                    .map(|d| d.transport.label().into())
+                                    .unwrap_or_else(|| "None".into()),
+                                last_seen_device
+                                    .as_ref()
+                                    .map(|d| cfg.probe_mode(d.vid, d.pid))
+                                    .unwrap_or(ProbeMode::Unverified),
+                                active_flash_safe,
+                                cfg.flash_min_interval_s,
+                            );
+                        }
+                        Err(e) => {
+                            log_line("capture", &format!("GDI open failed: {e:?}"));
+                        }
+                    }
+                }
+                gdi_capturer
+                    .as_mut()
+                    .and_then(|c| c.sample_frame(cfg.ambience_mode, cfg.saturation_boost))
+            }
+            CaptureBackend::Dxgi => {
+                #[cfg(feature = "dxgi-capture")]
+                {
+                    let timeout_ms = frame_period.as_millis().clamp(16, 120) as u32;
+                    let can_retry_dxgi = last_dxgi_retry_at
+                        .map(|t| t.elapsed() >= Duration::from_secs(3))
+                        .unwrap_or(true);
+                    if dxgi_capturer.is_none() && can_retry_dxgi {
+                        last_dxgi_retry_at = Some(Instant::now());
+                        match DxgiCapturer::open(&cfg.monitor_id) {
+                            Ok(c) => dxgi_capturer = Some(c),
+                            Err(e) => {
+                                log_line(
+                                    "capture",
+                                    &format!("DXGI open failed (GDI fallback): {e:?}"),
+                                );
+                            }
+                        }
+                    }
+                    if let Some(cap) = dxgi_capturer.as_mut() {
+                        match cap.sample_frame(timeout_ms, cfg.ambience_mode, cfg.saturation_boost)
+                        {
+                            Ok(Some(s)) => Some(s),
+                            Ok(None) => None,
+                            Err(CaptureError::UnsupportedFormat(fmt)) => {
+                                log_line("capture", &format!("unsupported DXGI format: {fmt}"));
+                                None
+                            }
+                            Err(e) => {
+                                log_line("capture", &format!("DXGI error, retrying: {e:?}"));
+                                dxgi_capturer = None;
+                                last_dxgi_retry_at = Some(Instant::now());
+                                None
+                            }
+                        }
+                    } else {
+                        if gdi_capturer.is_none() {
+                            gdi_capturer = GdiCapturer::open(&cfg.monitor_id).ok();
+                        }
+                        gdi_capturer
+                            .as_mut()
+                            .and_then(|c| c.sample_frame(cfg.ambience_mode, cfg.saturation_boost))
+                    }
+                }
+                #[cfg(not(feature = "dxgi-capture"))]
+                {
+                    if gdi_capturer.is_none() {
+                        gdi_capturer = GdiCapturer::open(&cfg.monitor_id).ok();
+                    }
+                    gdi_capturer
+                        .as_mut()
+                        .and_then(|c| c.sample_frame(cfg.ambience_mode, cfg.saturation_boost))
+                }
+            }
+        };
+
+        if let Some(s) = fresh_stats {
+            last_stats = Some(s);
+        }
+
+        if let Some(stats) = last_stats {
+            let is_cinema = cfg.ambience_mode == AmbienceMode::Cinema;
+            let (db_h, db_s) = if active_flash_safe {
+                (FLASH_SAFE_DEADBAND_HUE, FLASH_SAFE_DEADBAND_SAT)
+            } else if is_cinema {
+                (CINEMA_DEADBAND_HUE, CINEMA_DEADBAND_SAT)
+            } else {
+                (DEADBAND_HUE, DEADBAND_SAT)
+            };
+            let eff_tau_s = if is_cinema {
+                cfg.smoothing_tau_s.max(1.25)
+            } else {
+                cfg.smoothing_tau_s
+            };
+            if let Some(hs) =
+                smoother.update_with_options(stats, dt_s, eff_tau_s, db_h, db_s, is_cinema)
+            {
+                pending_color = Some(hs);
+            }
+            let cur = smoother.current_hs();
+            let raw_target_brightness = if cfg.auto_brightness {
+                compute_auto_brightness(
+                    stats.mean_luma,
+                    smoother.is_dark_hold(),
+                    stats.target_hs.is_some(),
+                    cfg.brightness,
+                )
+            } else {
+                cfg.brightness
+            };
+            let target_brightness = if is_cinema && cfg.auto_brightness {
+                smoother.smooth_brightness(raw_target_brightness, dt_s, 0.95)
+            } else {
+                raw_target_brightness
+            };
+
+            let preview_val = (cur.hue, cur.sat, target_brightness);
+            if last_preview_val != Some(preview_val)
+                && last_preview_at.elapsed() >= Duration::from_millis(120)
+            {
+                last_preview_at = Instant::now();
+                last_preview_val = Some(preview_val);
+                let _ = ui_tx.send(UiUpdate::PreviewHs {
+                    hue: cur.hue,
+                    sat: cur.sat,
+                    live_brightness: target_brightness,
+                });
+                wake(hwnd_raw, WM_WORKER_EVENT);
+            }
+
+            if let (Some(_), Some(transport)) =
+                (sink.as_ref(), active_device.as_ref().map(|d| d.transport))
+            {
+                let bri_interval = if active_flash_safe {
+                    Duration::from_secs(cfg.flash_min_interval_s)
+                } else {
+                    Duration::from_millis(400)
+                };
+                let can_send_bri = brightness_dirty
+                    || last_brightness_send_at
+                        .map(|t| t.elapsed() >= bri_interval)
+                        .unwrap_or(true);
+
+                if target_brightness != active_brightness && can_send_bri {
+                    if let Some(active_sink) = sink.as_mut() {
+                        match active_sink.set_brightness(target_brightness) {
+                            Ok(()) => {
+                                active_brightness = target_brightness;
+                                last_brightness_send_at = Some(Instant::now());
+                            }
+                            Err(e) => {
+                                log_line("hid", &format!("set_brightness failed: {e}"));
+                                sink = None;
+                                active_device = None;
+                            }
+                        }
+                    }
+                }
+
+                if target_brightness > 0 {
+                    if let Some(hs) = pending_color {
+                        let min_interval = if active_flash_safe {
+                            Duration::from_secs(cfg.flash_min_interval_s)
+                        } else if is_cinema {
+                            transport.cinema_min_interval()
+                        } else {
+                            transport.min_send_interval()
+                        };
+                        let can_send = last_send_at
+                            .map(|t| t.elapsed() >= min_interval)
+                            .unwrap_or(true);
+                        if can_send {
+                            if let Some(active_sink) = sink.as_mut() {
+                                let led_hue = calibrate_led_hue(hs.hue);
+                                if let Err(e) = active_sink.set_color(led_hue, hs.sat) {
+                                    log_line("hid", &format!("set_color failed: {e}"));
+                                    sink = None;
+                                    active_device = None;
+                                } else {
+                                    pending_color = None;
+                                    last_send_at = Some(Instant::now());
+                                    let _ = ui_tx.send(UiUpdate::LastSent {
+                                        text: format!(
+                                            "Last sent: H {led_hue}  S {}  Bri {active_brightness}",
+                                            hs.sat
+                                        ),
+                                    });
+                                    wake(hwnd_raw, WM_WORKER_EVENT);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        thread::sleep(frame_period.saturating_sub(Duration::from_millis(1)));
+    }
+}
+
+fn main() {
+    let Some(_instance_guard) = SingleInstanceGuard::try_acquire() else {
+        return;
+    };
+
+    let hwnd = match create_hidden_popup_window() {
+        Ok(h) => h,
+        Err(e) => {
+            log_line("app", &e);
+            return;
+        }
+    };
+    let hwnd_raw = hwnd.0 as usize;
+    let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+
+    let config = Config::load();
+    let run_on_startup = is_run_on_startup_enabled();
+    let mut monitors = enumerate_monitors();
+    let mut tray = match TrayState::new(
+        &monitors,
+        &config.monitor_id,
+        config.brightness,
+        false,
+        run_on_startup,
+    ) {
+        Ok(t) => t,
+        Err(e) => {
+            log_line("tray", &e);
+            return;
+        }
+    };
+
+    let initial_snap = PanelSnapshot {
+        ambience_enabled: config.ambience_enabled,
+        ambience_mode: config.ambience_mode,
+        auto_brightness: config.auto_brightness,
+        run_on_startup,
+        live_brightness: config.brightness,
+        monitor_label: active_monitor_label(&monitors, &config.monitor_id),
+        brightness: config.brightness,
+        tau_s: config.smoothing_tau_s,
+        flash_min_interval_s: config.flash_min_interval_s,
+        ..PanelSnapshot::default()
+    };
+    let snap = Rc::new(RefCell::new(initial_snap.clone()));
+
+    let (action_tx, action_rx) = mpsc::channel::<PanelAction>();
+    let action_tx_cb = action_tx.clone();
+    let mut panel = match CompactPanel::create(initial_snap, move |action| {
+        let _ = action_tx_cb.send(action);
+        wake(hwnd_raw, WM_PANEL_ACTION);
+    }) {
+        Ok(p) => p,
+        Err(e) => {
+            log_line("panel", &e);
+            return;
+        }
+    };
+
+    let shared = Arc::new((
+        Mutex::new(SharedState {
+            config: config.clone(),
+            paused: false,
+            quit: false,
+            monitor_dirty: false,
+            brightness_dirty: false,
+        }),
+        Condvar::new(),
+    ));
+
+    let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
+    let (ui_tx, ui_rx) = mpsc::channel::<UiUpdate>();
+
+    MenuEvent::set_event_handler(Some(move |_evt| {
+        wake(hwnd_raw, WM_TRAY_MENU_EVENT);
+    }));
+    TrayIconEvent::set_event_handler(Some(move |_evt| {
+        wake(hwnd_raw, WM_TRAY_ICON_EVENT);
+    }));
+
+    // Tray-only by default: opens silently into the system tray. Pass `--show` to open controls on launch.
+    let show_on_launch = std::env::args().any(|a| a == "--show");
+    log_line("app", "VIAmbience started");
+    if show_on_launch {
+        panel.show_near_tray();
+    }
+
+    let worker_shared = Arc::clone(&shared);
+    let worker = thread::spawn(move || worker_loop(worker_shared, cmd_rx, ui_tx, hwnd_raw));
+
+    let mut msg = MSG::default();
+    unsafe {
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if msg.message == WM_QUIT {
+                break;
+            }
+            if msg.message == WM_DISPLAYCHANGE {
+                monitors = enumerate_monitors();
+                let active_id = shared.0.lock().unwrap().config.monitor_id.clone();
+                tray.rebuild_monitors(&monitors, &active_id);
+                shared.0.lock().unwrap().monitor_dirty = true;
+                snap.borrow_mut().monitor_label = active_monitor_label(&monitors, &active_id);
+                panel.update(snap.borrow().clone());
+            } else if msg.message == WM_DEVICE_CHANGED {
+                let _ = cmd_tx.send(WorkerCommand::RescanDevices);
+                shared.1.notify_all();
+            } else if taskbar_created_msg != 0 && msg.message == taskbar_created_msg {
+                tray.recreate_icon();
+            } else if msg.message == WM_TRAY_ICON_EVENT {
+                while let Ok(evt) = TrayIconEvent::receiver().try_recv() {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = evt
+                    {
+                        panel.toggle_near_tray();
+                    }
+                }
+            } else if msg.message == WM_PANEL_ACTION {
+                while let Ok(action) = action_rx.try_recv() {
+                    match action {
+                        PanelAction::Close => panel.hide(),
+                        PanelAction::Quit => {
+                            let (lock, cvar) = &*shared;
+                            let mut guard = lock.lock().unwrap();
+                            guard.quit = true;
+                            guard.paused = false;
+                            cvar.notify_all();
+                            PostQuitMessage(0);
+                        }
+                        PanelAction::TestConnection => {
+                            snap.borrow_mut().test_message = "Testing VIA readback...".into();
+                            snap.borrow_mut().test_ok = None;
+                            snap.borrow_mut().awaiting_verdict = false;
+                            panel.update(snap.borrow().clone());
+                            let _ = cmd_tx.send(WorkerCommand::TestConnection);
+                            shared.1.notify_all();
+                        }
+                        PanelAction::TestColorTeal => {
+                            snap.borrow_mut().test_message = "Sending teal test packet...".into();
+                            snap.borrow_mut().test_ok = None;
+                            panel.update(snap.borrow().clone());
+                            let _ = cmd_tx.send(WorkerCommand::TestColorTeal);
+                            shared.1.notify_all();
+                        }
+                        PanelAction::VerdictRamOnly => {
+                            let _ = cmd_tx.send(WorkerCommand::SaveVerdict(ProbeMode::RamOnly));
+                            shared.1.notify_all();
+                        }
+                        PanelAction::VerdictFlashWrite => {
+                            let _ = cmd_tx.send(WorkerCommand::SaveVerdict(ProbeMode::FlashWrite));
+                            shared.1.notify_all();
+                        }
+                        PanelAction::ToggleAmbience => {
+                            let enabled = {
+                                let (lock, cvar) = &*shared;
+                                let mut guard = lock.lock().unwrap();
+                                guard.config.ambience_enabled = !guard.config.ambience_enabled;
+                                if guard.config.ambience_enabled {
+                                    guard.paused = false;
+                                }
+                                let _ = guard.config.save();
+                                let e = guard.config.ambience_enabled;
+                                cvar.notify_all();
+                                e
+                            };
+                            if enabled {
+                                let _ = cmd_tx.send(WorkerCommand::ClearVerdictHold);
+                            }
+                            tray.set_paused(!enabled);
+                            snap.borrow_mut().ambience_enabled = enabled;
+                            panel.update(snap.borrow().clone());
+                        }
+                        PanelAction::SetAmbienceMode(idx) => {
+                            let mode = AmbienceMode::from_index(idx);
+                            {
+                                let (lock, cvar) = &*shared;
+                                let mut guard = lock.lock().unwrap();
+                                guard.config.ambience_mode = mode;
+                                let _ = guard.config.save();
+                                cvar.notify_all();
+                            }
+                            snap.borrow_mut().ambience_mode = mode;
+                            panel.update(snap.borrow().clone());
+                        }
+                        PanelAction::ToggleAutoBrightness => {
+                            let enabled = {
+                                let (lock, cvar) = &*shared;
+                                let mut guard = lock.lock().unwrap();
+                                guard.config.auto_brightness = !guard.config.auto_brightness;
+                                guard.brightness_dirty = true;
+                                let _ = guard.config.save();
+                                let e = guard.config.auto_brightness;
+                                cvar.notify_all();
+                                e
+                            };
+                            snap.borrow_mut().auto_brightness = enabled;
+                            panel.update(snap.borrow().clone());
+                        }
+                        PanelAction::ToggleRunOnStartup => {
+                            let target = !is_run_on_startup_enabled();
+                            match set_run_on_startup(target) {
+                                Ok(()) => {
+                                    tray.set_startup_checked(target);
+                                    snap.borrow_mut().run_on_startup = target;
+                                }
+                                Err(e) => {
+                                    log_line("startup", &e);
+                                    snap.borrow_mut().test_message = e;
+                                    snap.borrow_mut().test_ok = Some(false);
+                                }
+                            }
+                            panel.update(snap.borrow().clone());
+                        }
+                        PanelAction::CycleMonitor => {
+                            monitors = enumerate_monitors();
+                            if !monitors.is_empty() {
+                                let next_id = {
+                                    let (lock, cvar) = &*shared;
+                                    let mut guard = lock.lock().unwrap();
+                                    let cur_idx = monitors
+                                        .iter()
+                                        .position(|m| m.id == guard.config.monitor_id)
+                                        .unwrap_or(0);
+                                    let next = &monitors[(cur_idx + 1) % monitors.len()];
+                                    guard.config.monitor_id = next.id.clone();
+                                    guard.monitor_dirty = true;
+                                    let _ = guard.config.save();
+                                    cvar.notify_all();
+                                    next.id.clone()
+                                };
+                                tray.rebuild_monitors(&monitors, &next_id);
+                                snap.borrow_mut().monitor_label =
+                                    active_monitor_label(&monitors, &next_id);
+                                panel.update(snap.borrow().clone());
+                            }
+                        }
+                        PanelAction::SetBrightness(level) => {
+                            let clamped = level.min(9);
+                            {
+                                let (lock, cvar) = &*shared;
+                                let mut guard = lock.lock().unwrap();
+                                guard.config.brightness = clamped;
+                                guard.brightness_dirty = true;
+                                let _ = guard.config.save();
+                                cvar.notify_all();
+                            }
+                            tray.set_brightness_checked(clamped);
+                            snap.borrow_mut().brightness = clamped;
+                            panel.update(snap.borrow().clone());
+                        }
+                        PanelAction::SetFadePreset(preset) => {
+                            let tau = match preset {
+                                0 => 0.25,
+                                2 => 1.10,
+                                _ => 0.55,
+                            };
+                            {
+                                let mut guard = shared.0.lock().unwrap();
+                                guard.config.smoothing_tau_s = tau;
+                                let _ = guard.config.save();
+                            }
+                            snap.borrow_mut().tau_s = tau;
+                            panel.update(snap.borrow().clone());
+                        }
+                    }
+                }
+            } else if msg.message == WM_WORKER_EVENT {
+                while let Ok(update) = ui_rx.try_recv() {
+                    match update {
+                        UiUpdate::Status {
+                            text,
+                            kind,
+                            connected,
+                            device_name,
+                            transport_label,
+                            probe_mode,
+                            flash_safe_active,
+                            flash_min_interval_s,
+                        } => {
+                            tray.set_status(&text, kind);
+                            let mut s = snap.borrow_mut();
+                            s.status_text = text;
+                            s.connected = connected;
+                            s.device_name = device_name;
+                            s.transport_label = transport_label;
+                            s.probe_mode = probe_mode;
+                            s.flash_safe_active = flash_safe_active;
+                            s.flash_min_interval_s = flash_min_interval_s;
+                        }
+                        UiUpdate::PreviewHs {
+                            hue,
+                            sat,
+                            live_brightness,
+                        } => {
+                            let mut s = snap.borrow_mut();
+                            s.preview_hue = hue;
+                            s.preview_sat = sat;
+                            s.live_brightness = live_brightness;
+                        }
+                        UiUpdate::LastSent { text } => {
+                            snap.borrow_mut().last_sent_text = text;
+                        }
+                        UiUpdate::TestResult {
+                            message,
+                            ok,
+                            awaiting_verdict,
+                        } => {
+                            let mut s = snap.borrow_mut();
+                            s.test_message = message;
+                            s.test_ok = ok;
+                            s.awaiting_verdict = awaiting_verdict;
+                        }
+                    }
+                }
+                panel.update(snap.borrow().clone());
+            } else if msg.message == WM_TRAY_MENU_EVENT {
+                while let Ok(event) = MenuEvent::receiver().try_recv() {
+                    let id = event.id.0.as_str();
+                    if id == MENU_ID_OPEN_PANEL {
+                        panel.show_near_tray();
+                    } else if id == MENU_ID_QUIT {
+                        let (lock, cvar) = &*shared;
+                        let mut guard = lock.lock().unwrap();
+                        guard.quit = true;
+                        guard.paused = false;
+                        cvar.notify_all();
+                        PostQuitMessage(0);
+                    } else if id == MENU_ID_STARTUP {
+                        let target = !is_run_on_startup_enabled();
+                        if set_run_on_startup(target).is_ok() {
+                            tray.set_startup_checked(target);
+                            snap.borrow_mut().run_on_startup = target;
+                            panel.update(snap.borrow().clone());
+                        }
+                    } else if id == MENU_ID_PAUSE {
+                        let (lock, cvar) = &*shared;
+                        let mut guard = lock.lock().unwrap();
+                        guard.paused = !guard.paused;
+                        let paused = guard.paused;
+                        cvar.notify_all();
+                        drop(guard);
+                        tray.set_paused(paused);
+                    } else if id == MENU_ID_REFRESH_MONITORS {
+                        monitors = enumerate_monitors();
+                        let active_id = shared.0.lock().unwrap().config.monitor_id.clone();
+                        tray.rebuild_monitors(&monitors, &active_id);
+                        snap.borrow_mut().monitor_label =
+                            active_monitor_label(&monitors, &active_id);
+                        panel.update(snap.borrow().clone());
+                    } else if let Some(mon_id) = id.strip_prefix(MENU_PREFIX_MONITOR) {
+                        let mut guard = shared.0.lock().unwrap();
+                        guard.config.monitor_id = mon_id.to_string();
+                        guard.monitor_dirty = true;
+                        let _ = guard.config.save();
+                        drop(guard);
+                        tray.set_monitor_checked(mon_id);
+                        snap.borrow_mut().monitor_label = active_monitor_label(&monitors, mon_id);
+                        panel.update(snap.borrow().clone());
+                    } else if let Some(level_str) = id.strip_prefix(MENU_PREFIX_BRIGHTNESS) {
+                        if let Ok(level) = level_str.parse::<u8>() {
+                            let clamped = level.min(9);
+                            let mut guard = shared.0.lock().unwrap();
+                            guard.config.brightness = clamped;
+                            guard.brightness_dirty = true;
+                            let _ = guard.config.save();
+                            drop(guard);
+                            tray.set_brightness_checked(clamped);
+                            snap.borrow_mut().brightness = clamped;
+                            panel.update(snap.borrow().clone());
+                        }
+                    }
+                }
+            } else {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    {
+        let (lock, cvar) = &*shared;
+        let mut guard = lock.lock().unwrap();
+        guard.quit = true;
+        guard.paused = false;
+        cvar.notify_all();
+    }
+    let _ = worker.join();
+}

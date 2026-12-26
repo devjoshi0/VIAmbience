@@ -1,0 +1,48 @@
+# Build outputs
+/target
+*.exe
+*.pdb
+*.lib
+*.dll
+*.exp
+
+# Runtime state & logs
+*.log
+config.toml
+*.toml.tmp
+
+# Secrets, keys, and environment files
+.env
+.env.*
+*.key
+*.pem
+*.pfx
+*.p12
+*.cer
+*.crt
+secrets.*
+credentials.*
+
+# AI & agentic coding artifacts
+.agents/
+.claude/
+.codex/
+.cursor/
+.gemini/
+.gstack/
+.aider*
+.copilot/
+.windsurf/
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+docs/designs/
+*-test-outcome-*.md
+TODOS.md
+
+# OS & editor noise
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
