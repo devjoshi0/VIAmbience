@@ -1298,7 +1298,7 @@ fn worker_loop(
             .map(|s| s.transport())
             .unwrap_or(Transport::Usb);
         let eff_fps = if is_royuan {
-            cfg.capture_fps.min(2)
+            cfg.capture_fps.min(5)
         } else {
             match active_transport {
                 Transport::Usb | Transport::OpenRgb => cfg.capture_fps,
@@ -1427,8 +1427,9 @@ fn worker_loop(
             } else {
                 cfg.smoothing_tau_s
             };
+            let use_rgb_tween = is_cinema || is_royuan;
             if let Some(hs) =
-                smoother.update_with_options(stats, dt_s, eff_tau_s, db_h, db_s, is_cinema)
+                smoother.update_with_options(stats, dt_s, eff_tau_s, db_h, db_s, use_rgb_tween)
             {
                 pending_color = Some(hs);
             }

@@ -23,12 +23,12 @@ pub const ROYUAN_MAX_BRIGHTNESS: u8 = 4;
 /// Minimum spacing between any two feature reports on `yc500`/`gen2` control endpoints
 /// to prevent `ERROR_GEN_FAILURE` (os error 31) stalls.
 pub const ROYUAN_MIN_CMD_GAP: Duration = Duration::from_millis(80);
-/// Minimum interval between ambient color updates on ROYUAN boards.
-/// Stock `yc500` firmware restarts its LED renderer on each `SET_LEDPARAM` (causing a brief blink)
-/// and stalls under rapid writes, so updates stay calm (3s floor + wide scene-cut deadband).
-pub const ROYUAN_MIN_STREAM_INTERVAL: Duration = Duration::from_secs(3);
-pub const ROYUAN_DEADBAND_HUE: i16 = 14;
-pub const ROYUAN_DEADBAND_SAT: i16 = 28;
+/// Minimum interval between ambient color updates on ROYUAN boards (~2.2 Hz).
+/// Keeps dynamic RGB tweening responsive while avoiding the 10 Hz `os error 31` stall
+/// observed on `yc500` USB control endpoints.
+pub const ROYUAN_MIN_STREAM_INTERVAL: Duration = Duration::from_millis(450);
+pub const ROYUAN_DEADBAND_HUE: i16 = 3;
+pub const ROYUAN_DEADBAND_SAT: i16 = 6;
 
 /// Known ROYUAN / YC500 / YC3121 / Gen2 keyboard vendor IDs from open-source board lists.
 /// Restricting to these VIDs avoids opening unrelated `0xFFFF:0x0002` vendor HID devices.
