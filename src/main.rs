@@ -1486,7 +1486,11 @@ fn worker_loop(
                                 if is_royuan {
                                     // ROYUAN applies brightness in RGB inside `0x0E`, so push current color (including 0,0,0 dim-off).
                                     if target_brightness == 0 {
-                                        let led_hue = calibrate_led_hue(cur.hue);
+                                        let led_hue = if is_royuan {
+                                            cur.hue
+                                        } else {
+                                            calibrate_led_hue(cur.hue)
+                                        };
                                         if let Err(e) = active_sink.set_color(led_hue, cur.sat) {
                                             log_line("hid", &format!("royuan dim-off failed: {e}"));
                                             sink = None;
@@ -1525,7 +1529,13 @@ fn worker_loop(
                             .unwrap_or(true);
                         if can_send {
                             if let Some(active_sink) = sink.as_mut() {
-                                let led_hue = calibrate_led_hue(hs.hue);
+                                // ROYUAN `0x0E` already linearizes sRGB -> PWM LEDs, so skip the
+                                // HSV orange hue shift to keep exact hue and saturation match.
+                                let led_hue = if is_royuan {
+                                    hs.hue
+                                } else {
+                                    calibrate_led_hue(hs.hue)
+                                };
                                 if let Err(e) = active_sink.set_color(led_hue, hs.sat) {
                                     log_line("hid", &format!("set_color failed: {e}"));
                                     if e.contains("os error 31") {

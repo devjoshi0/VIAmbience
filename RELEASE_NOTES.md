@@ -1,3 +1,13 @@
+# VIAmbience v0.1.0 Beta 7 (`v0.1.0-beta.7`)
+
+Linear-light RGB color matching for **ROYUAN (`0x3151`)** keyboards so keycap saturation and hue match the preview swatch in VIAmbience.
+
+## What's Fixed
+- **sRGB-to-linear RGB conversion on `SET_SCREEN_COLOR` (`0x0E`):** Keyboard PWM SMD LEDs are linear whereas the UI swatch is sRGB (gamma ~2.2). Sending raw sRGB lifted lower channels and washed out mid-saturated colors. `hs_to_royuan_linear_rgb` in `src/royuan.rs` now converts through the existing `srgb_u8_to_linear` LUT before brightness scaling and clamps pure white to `0xFAFAFA`.
+- **Removed duplicate warm-hue shift on ROYUAN:** Skipped `calibrate_led_hue` for ROYUAN `0x0E` in `src/main.rs` so oranges and reds match the exact hue shown on the software swatch instead of shifting overly red.
+
+---
+
 # VIAmbience v0.1.0 Beta 6 (`v0.1.0-beta.6`)
 
 Smooth, zero-blink, RAM-only RGB streaming on **ROYUAN (`0x3151`)** keyboards including **YUNZII B75 PRO (`3151:4015`, ID `1882`)**.

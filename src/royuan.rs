@@ -3,7 +3,7 @@ use std::ffi::CString;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::color::{hs_to_rgb_u8, rgb_to_hs_255};
+use crate::color::{hs_to_rgb_u8, rgb_to_hs_255, srgb_u8_to_linear};
 use crate::hid::{detect_transport, KeyboardSink, Transport};
 
 pub const ROYUAN_USAGE_PAGE: u16 = 0xFFFF;
@@ -390,6 +390,29 @@ impl RoyuanHidSink {
     }
 }
 
+/// Convert VIA HSV `(hue, sat)` in `0..=255` and UI brightness (`0..=9`) into linear-light
+/// RGB bytes suitable for PWM SMD LEDs via `SET_SCREEN_COLOR` (`0x0E`).
+///
+/// Monitor swatches are sRGB (gamma ~2.2), whereas keyboard PWM LEDs are linear. Sending raw
+/// sRGB lifts the lower channels (white floor) and makes mid-saturated tones look washed out.
+pub fn hs_to_royuan_linear_rgb(hue: u8, sat: u8, ui_brightness: u8) -> (u8, u8, u8) {
+    let bri = ui_brightness.min(9);
+    if bri == 0 {
+        return (0, 0, 0);
+    }
+    let (sr, sg, sb) = hs_to_rgb_u8(hue, sat);
+    let scale = (bri as f32) / 9.0;
+    let rs = (srgb_u8_to_linear(sr) * scale * 255.0).round().clamp(0.0, 255.0) as u8;
+    let gs = (srgb_u8_to_linear(sg) * scale * 255.0).round().clamp(0.0, 255.0) as u8;
+    let bs = (srgb_u8_to_linear(sb) * scale * 255.0).round().clamp(0.0, 255.0) as u8;
+    // Pure white transmits as 0xFAFAFA per ROYUAN firmware quirk.
+    if rs == 0xFF && gs == 0xFF && bs == 0xFF {
+        (0xFA, 0xFA, 0xFA)
+    } else {
+        (rs, gs, bs)
+    }
+}
+
 impl KeyboardSink for RoyuanHidSink {
     fn transport(&self) -> Transport {
         self.candidate.transport
@@ -407,11 +430,7 @@ impl KeyboardSink for RoyuanHidSink {
     }
 
     fn set_color(&mut self, hue: u8, sat: u8) -> Result<(), String> {
-        let (r, g, b) = hs_to_rgb_u8(hue, sat);
-        let scale = (self.brightness.min(9) as f32) / 9.0;
-        let rs = (r as f32 * scale).round().clamp(0.0, 255.0) as u8;
-        let gs = (g as f32 * scale).round().clamp(0.0, 255.0) as u8;
-        let bs = (b as f32 * scale).round().clamp(0.0, 255.0) as u8;
+        let (rs, gs, bs) = hs_to_royuan_linear_rgb(hue, sat, self.brightness);
         self.write_screen_color(rs, gs, bs)
     }
 }
@@ -453,6 +472,19 @@ mod tests {
         assert_eq!(scale_royuan_brightness(0), 0);
         assert_eq!(scale_royuan_brightness(5), 2);
         assert_eq!(scale_royuan_brightness(9), 4);
+    }
+
+    #[test]
+    fn linear_rgb_preserves_primaries_and_matches_swatch_saturation() {
+        assert_eq!(hs_to_royuan_linear_rgb(0, 255, 9), (255, 0, 0));
+        assert_eq!(hs_to_royuan_linear_rgb(0, 255, 0), (0, 0, 0));
+        assert_eq!(hs_to_royuan_linear_rgb(0, 0, 9), (250, 250, 250));
+
+        // Mid-saturated orange must drop its sRGB white-floor significantly for PWM LEDs.
+        let (sr, sg, sb) = hs_to_rgb_u8(22, 180);
+        let (lr, lg, lb) = hs_to_royuan_linear_rgb(22, 180, 9);
+        assert_eq!(lr, sr);
+        assert!(lg < sg && lb < sb, "expected lower white mix: linear=({lr},{lg},{lb}) srgb=({sr},{sg},{sb})");
     }
 
     #[test]
