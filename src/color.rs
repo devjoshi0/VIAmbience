@@ -141,15 +141,15 @@ pub fn calibrate_led_hue(hue_255: u8) -> u8 {
     (h - shift).round().clamp(0.0, 255.0) as u8
 }
 
-/// Compensate for keyboard RGB LED white-mixing behind keycaps so screen colors stay vivid.
-/// Neutral grays/whites (`s < 0.04`) remain neutral instead of amplifying compression noise.
+/// Compensate for keyboard RGB LED white-mixing behind keycaps without slamming mixed scenes
+/// to neon full saturation. Neutral grays/whites (`s < 0.04`) remain neutral.
 #[inline]
 pub fn boost_led_saturation(sat_255: f32, boost: f32) -> f32 {
     let s = (sat_255 / 255.0).clamp(0.0, 1.0);
     if s <= 0.04 {
         return sat_255.clamp(0.0, 255.0);
     }
-    let lifted = s.powf(0.55) * boost;
+    let lifted = s.powf(0.75) * boost;
     (lifted * 255.0).clamp(0.0, 255.0)
 }
 
@@ -235,9 +235,11 @@ pub fn sample_bgra8_frame_with_mode(
                     let px_sat = if max_c > 1e-4 { chroma / max_c } else { 0.0 };
                     let w = match mode {
                         AmbienceMode::Average => 1.0_f64,
-                        AmbienceMode::Cinema => (0.45 + chroma * 1.2) as f64,
+                        // Gentle chroma tie-breaker (matching laptop Adaptive Color) so bright
+                        // visible scenes guide the hue without tiny neon UI icons hijacking it.
+                        AmbienceMode::Cinema => (0.85 + chroma * 0.30) as f64,
                         AmbienceMode::Vivid | AmbienceMode::Bottom => {
-                            (0.15 + chroma * chroma * 3.0) as f64
+                            (0.25 + chroma * chroma * 2.0) as f64
                         }
                     };
                     r_sum += r as f64 * w;
@@ -279,15 +281,15 @@ pub fn sample_bgra8_frame_with_mode(
     // average) so vivid orange/red/blue elements keep their true saturation instead of turning
     // pastel yellow/white.
     let pixel_mean_s = ((sat_sum / weight_sum) as f32 * 255.0).clamp(0.0, 255.0);
-    let blended_s = match mode {
-        AmbienceMode::Average => vec_s * 0.65 + pixel_mean_s * 0.35,
-        AmbienceMode::Cinema => vec_s * 0.45 + pixel_mean_s * 0.55,
-        AmbienceMode::Vivid | AmbienceMode::Bottom => vec_s * 0.35 + pixel_mean_s * 0.65,
-    };
     let s_out = match mode {
-        AmbienceMode::Average => boost_led_saturation(blended_s, 1.22),
-        AmbienceMode::Cinema => boost_led_saturation(blended_s, sat_boost),
-        AmbienceMode::Vivid | AmbienceMode::Bottom => boost_led_saturation(blended_s, sat_boost),
+        // Pure linear-light consensus (matches screen & laptop Adaptive Color):
+        // calm/mixed screens stay soft pastel or warm white; bold scenes stay rich.
+        AmbienceMode::Average => vec_s.clamp(0.0, 255.0),
+        AmbienceMode::Cinema => (vec_s * sat_boost.min(1.12)).clamp(0.0, 255.0),
+        AmbienceMode::Vivid | AmbienceMode::Bottom => {
+            let blended_s = vec_s * 0.55 + pixel_mean_s * 0.45;
+            boost_led_saturation(blended_s, sat_boost)
+        }
     };
 
     SampleStats {
@@ -310,6 +312,9 @@ pub struct AmbientSmoother {
     dark_hold: bool,
     state_h: f32,
     state_s: f32,
+    stage1_rgb: (f32, f32, f32),
+    stage2_rgb: (f32, f32, f32),
+    rgb_initialized: bool,
     state_bri: f32,
     bri_initialized: bool,
     last_sent: Option<HsColor>,
@@ -328,6 +333,9 @@ impl AmbientSmoother {
             dark_hold: false,
             state_h: 0.0,
             state_s: 0.0,
+            stage1_rgb: (0.0, 0.0, 0.0),
+            stage2_rgb: (0.0, 0.0, 0.0),
+            rgb_initialized: false,
             state_bri: 0.0,
             bri_initialized: false,
             last_sent: None,
@@ -411,61 +419,68 @@ impl AmbientSmoother {
         } else {
             1.0 - (-dt_s / tau_s).exp()
         };
+        // Two cascaded RGB stages start from zero velocity on frame 0 and absorb brief
+        // flashes on busy multi-color screens while converging smoothly on sustained changes.
+        let alpha_stage = if tau_s <= 0.001 || dt_s <= 0.0 {
+            1.0
+        } else {
+            1.0 - (-dt_s / (tau_s * 0.55)).exp()
+        };
 
-        if self.dark_hold {
-            if let Some((target_h, target_s)) = stats.target_hs {
-                // Deep-black frame with a secondary/accent color present: track that accent
-                // color at lowest brightness (1) instead of turning off or flashing white.
-                if !self.initialized {
-                    self.initialized = true;
-                    self.state_h = target_h;
-                    self.state_s = target_s;
-                } else if rgb_tween {
-                    let (cr, cg, cb) = hs_to_rgb_f32(self.state_h, self.state_s);
-                    let (tr, tg, tb) = hs_to_rgb_f32(target_h, target_s);
-                    let nr = cr + alpha * (tr - cr);
-                    let ng = cg + alpha * (tg - cg);
-                    let nb = cb + alpha * (tb - cb);
-                    let (nh, ns) = rgb_to_hs_255(nr, ng, nb);
-                    if ns > ACHROMATIC_SAT_HOLD {
-                        self.state_h = nh;
-                    }
-                    self.state_s = ns;
-                } else {
-                    if target_s > ACHROMATIC_SAT_HOLD {
-                        let delta = circular_hue_delta(self.state_h, target_h);
-                        self.state_h = (self.state_h + alpha * delta).rem_euclid(256.0);
-                    }
-                    self.state_s += alpha * (target_s - self.state_s);
-                }
-            } else if !self.initialized {
-                self.initialized = true;
-                self.state_h = 0.0;
-                self.state_s = 0.0;
-            }
-        } else if let Some((target_h, target_s)) = stats.target_hs {
+        let mut step_target = |target_h: f32, target_s: f32| {
             if !self.initialized {
                 self.initialized = true;
                 self.state_h = target_h;
                 self.state_s = target_s;
+                let rgb = hs_to_rgb_f32(target_h, target_s);
+                self.stage1_rgb = rgb;
+                self.stage2_rgb = rgb;
+                self.rgb_initialized = true;
             } else if rgb_tween {
-                let (cr, cg, cb) = hs_to_rgb_f32(self.state_h, self.state_s);
+                if !self.rgb_initialized {
+                    let cur = hs_to_rgb_f32(self.state_h, self.state_s);
+                    self.stage1_rgb = cur;
+                    self.stage2_rgb = cur;
+                    self.rgb_initialized = true;
+                }
                 let (tr, tg, tb) = hs_to_rgb_f32(target_h, target_s);
-                let nr = cr + alpha * (tr - cr);
-                let ng = cg + alpha * (tg - cg);
-                let nb = cb + alpha * (tb - cb);
-                let (nh, ns) = rgb_to_hs_255(nr, ng, nb);
+                self.stage1_rgb.0 += alpha_stage * (tr - self.stage1_rgb.0);
+                self.stage1_rgb.1 += alpha_stage * (tg - self.stage1_rgb.1);
+                self.stage1_rgb.2 += alpha_stage * (tb - self.stage1_rgb.2);
+                self.stage2_rgb.0 += alpha_stage * (self.stage1_rgb.0 - self.stage2_rgb.0);
+                self.stage2_rgb.1 += alpha_stage * (self.stage1_rgb.1 - self.stage2_rgb.1);
+                self.stage2_rgb.2 += alpha_stage * (self.stage1_rgb.2 - self.stage2_rgb.2);
+                let (nh, ns) =
+                    rgb_to_hs_255(self.stage2_rgb.0, self.stage2_rgb.1, self.stage2_rgb.2);
                 if ns > ACHROMATIC_SAT_HOLD {
                     self.state_h = nh;
                 }
                 self.state_s = ns;
             } else {
+                self.rgb_initialized = false;
                 if target_s > ACHROMATIC_SAT_HOLD {
                     let delta = circular_hue_delta(self.state_h, target_h);
                     self.state_h = (self.state_h + alpha * delta).rem_euclid(256.0);
                 }
                 self.state_s += alpha * (target_s - self.state_s);
             }
+        };
+
+        if self.dark_hold {
+            if let Some((target_h, target_s)) = stats.target_hs {
+                // Deep-black frame with a secondary/accent color present: track that accent
+                // color at lowest brightness (1) instead of turning off or flashing white.
+                step_target(target_h, target_s);
+            } else if !self.initialized {
+                self.initialized = true;
+                self.state_h = 0.0;
+                self.state_s = 0.0;
+                self.stage1_rgb = (1.0, 1.0, 1.0);
+                self.stage2_rgb = (1.0, 1.0, 1.0);
+                self.rgb_initialized = true;
+            }
+        } else if let Some((target_h, target_s)) = stats.target_hs {
+            step_target(target_h, target_s);
         }
 
         let next = self.current_hs();
@@ -670,6 +685,50 @@ mod tests {
                 "LUT mismatch at {v}"
             );
         }
+    }
+
+    #[test]
+    fn single_frame_flash_is_damped_in_rgb_tween_mode() {
+        let mut s = AmbientSmoother::new();
+        // Start steady on calm blue (H=170, S=200).
+        let blue = SampleStats {
+            target_hs: Some((170.0, 200.0)),
+            dark_ratio: 0.0,
+            mean_luma: 0.5,
+        };
+        let _ = s.update_with_options(blue, 0.1, 2.0, 1, 2, true);
+        let before = s.current_hs();
+
+        // Inject one 100ms neon red spike.
+        let red_spike = SampleStats {
+            target_hs: Some((0.0, 255.0)),
+            dark_ratio: 0.0,
+            mean_luma: 0.5,
+        };
+        let _ = s.update_with_options(red_spike, 0.1, 2.0, 1, 2, true);
+        let after = s.current_hs();
+
+        // Two-stage damping must barely budge from blue on a single brief flash.
+        assert!(
+            circular_hue_delta_u8(before.hue, after.hue).abs() <= 4,
+            "flash moved hue too far: before={before:?} after={after:?}"
+        );
+    }
+
+    #[test]
+    fn mixed_opposing_colors_stay_calm_in_cinema_mode() {
+        let w = 64;
+        let h = 64;
+        let buf = make_frame(w, h, |y| {
+            if y % 2 == 0 {
+                [0, 0, 255, 255] // pure red
+            } else {
+                [255, 255, 0, 255] // pure cyan
+            }
+        });
+        let stats = sample_bgra8_frame_with_mode(&buf, w, h, w * 4, AmbienceMode::Cinema, 1.15);
+        let (_, sat) = stats.target_hs.unwrap();
+        assert!(sat < 20.0, "expected near-neutral mixed ambient color, got {sat}");
     }
 
     #[test]

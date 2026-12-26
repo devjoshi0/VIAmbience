@@ -8,8 +8,8 @@ use crate::log_util::{app_dir, legacy_app_dir};
 pub const DEFAULT_BRIGHTNESS: u8 = 5;
 pub const MAX_BRIGHTNESS: u8 = 9;
 pub const DEFAULT_CAPTURE_FPS: u8 = 10;
-pub const DEFAULT_TAU_SECONDS: f32 = 0.55;
-pub const DEFAULT_SATURATION_BOOST: f32 = 1.65;
+pub const DEFAULT_TAU_SECONDS: f32 = 1.20;
+pub const DEFAULT_SATURATION_BOOST: f32 = 1.15;
 pub const DEFAULT_FLASH_MIN_INTERVAL_S: u64 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

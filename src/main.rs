@@ -1425,11 +1425,12 @@ fn worker_loop(
                 (DEADBAND_HUE, DEADBAND_SAT)
             };
             let eff_tau_s = if is_cinema {
-                cfg.smoothing_tau_s.max(1.25)
+                cfg.smoothing_tau_s.max(2.0)
             } else {
                 cfg.smoothing_tau_s
             };
-            let use_rgb_tween = is_cinema || is_royuan;
+            let use_rgb_tween =
+                is_cinema || is_royuan || cfg.ambience_mode == AmbienceMode::Average;
             if let Some(hs) =
                 smoother.update_with_options(stats, dt_s, eff_tau_s, db_h, db_s, use_rgb_tween)
             {
@@ -1447,7 +1448,7 @@ fn worker_loop(
                 cfg.brightness
             };
             let target_brightness = if is_cinema && cfg.auto_brightness {
-                smoother.smooth_brightness(raw_target_brightness, dt_s, 0.95)
+                smoother.smooth_brightness(raw_target_brightness, dt_s, 1.50)
             } else {
                 raw_target_brightness
             };
@@ -2003,9 +2004,9 @@ fn main() {
                         }
                         PanelAction::SetFadePreset(preset) => {
                             let tau = match preset {
-                                0 => 0.25,
-                                2 => 1.10,
-                                _ => 0.55,
+                                0 => 0.55,
+                                2 => 2.20,
+                                _ => 1.20,
                             };
                             {
                                 let mut guard = shared.0.lock().unwrap();

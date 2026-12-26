@@ -1,3 +1,18 @@
+# VIAmbience v0.1.0 Beta 8 (`v0.1.0-beta.8`)
+
+Calmer, more gradual two-stage color transitions and faithful ambient color matching inspired by laptop Adaptive Color (ASUS ROG Flow X16).
+
+## What's Improved
+- **Two-stage critically damped RGB glide (`src/color.rs`):** When `rgb_tween` is active (`Cinema`, `Average`, and `ROYUAN`), colors now pass through two cascaded RGB smoothing stages. Brief flashes and busy multi-color spikes are filtered out before pulling the keyboard, and sustained scene cuts accelerate smoothly from zero velocity instead of snapping.
+- **Faithful screen-matched saturation (`src/color.rs`, `src/config.rs`):**
+  - `Average` uses pure linear-light mean RGB (`vec_s` directly, zero `pixel_mean_s` mixing or `powf` lift).
+  - `Cinema` uses gentle weighting (`0.85 + chroma * 0.30`) and proportional saturation (`vec_s * sat_boost.min(1.12)`) so white, gray, and mixed screens stay soft warm-white or pastel while bold movie scenes stay rich.
+  - Kept `Vivid` and `Bottom` punchier for accent chasing (with softened `s^0.75` boost curve).
+  - Updated defaults: `DEFAULT_SATURATION_BOOST = 1.15`, `DEFAULT_TAU_SECONDS = 1.20`.
+- **Calmer fade presets (`src/panel.rs`, `src/main.rs`):** Updated presets to **Snappy (`0.55s`)**, **Balanced (`1.20s`)**, and **Cinema (`2.20s`)**, with a `2.0s` color floor and `1.50s` brightness fade in `Cinema` mode.
+
+---
+
 # VIAmbience v0.1.0 Beta 7 (`v0.1.0-beta.7`)
 
 Linear-light RGB color matching for **ROYUAN (`0x3151`)** keyboards so keycap saturation and hue match the preview swatch in VIAmbience.

@@ -72,7 +72,7 @@ impl Default for PanelSnapshot {
             monitor_label: "Primary monitor".into(),
             profile_label: "QMK (0-255, FX 1)".into(),
             brightness: 5,
-            tau_s: 0.55,
+            tau_s: 1.20,
             test_message: "Auto-detecting VIA keyboard (USB, 2.4G, or Bluetooth)...".into(),
             last_sent_text: String::new(),
             awaiting_verdict: false,
@@ -102,7 +102,7 @@ pub enum PanelAction {
     CycleProfile,
     LoadViaJson,
     SetBrightness(u8),
-    SetFadePreset(u8), // 0 = Snappy (0.25s), 1 = Balanced (0.55s), 2 = Cinema (1.10s)
+    SetFadePreset(u8), // 0 = Snappy (0.55s), 1 = Balanced (1.20s), 2 = Cinema (2.20s)
 }
 
 const RGB_BG: COLORREF = colorref(0x17, 0x16, 0x14);
@@ -150,13 +150,13 @@ pub fn hover_description(hit: Option<HitId>) -> &'static str {
             "Scales brightness with screen luminance. Pitch black turns LEDs off; dark scenes dim to 1."
         }
         Some(HitId::FadePreset(0)) => {
-            "Snappy (0.25s): Fast color response for gaming and rapid screen changes."
+            "Snappy (0.55s): Responsive yet smooth color shifts for gaming and fast scenes."
         }
         Some(HitId::FadePreset(1)) => {
-            "Balanced (0.55s): Smooth everyday pace for browsing, music, and mixed content."
+            "Balanced (1.20s): Calm, gradual everyday pace for browsing, music, and mixed content."
         }
         Some(HitId::FadePreset(2)) => {
-            "Cinema (1.10s): Slow, gentle fades so movie cuts glide without distracting flashes."
+            "Cinema (2.20s): Slow two-stage glide so busy cuts never snap to sudden colors."
         }
         Some(HitId::FadePreset(_)) => "Sets how quickly colors transition between frames.",
         Some(HitId::TestConn) => {
@@ -1137,9 +1137,9 @@ unsafe fn paint_panel(hdc: HDC, snap: &PanelSnapshot, hover: Option<HitId>, font
     // Fade presets
     SelectObject(hdc, fonts.label.into());
     let presets = [
-        (0u8, "Snappy", 0.25f32),
-        (1, "Balanced", 0.55),
-        (2, "Cinema", 1.10),
+        (0u8, "Snappy", 0.55f32),
+        (1, "Balanced", 1.20),
+        (2, "Cinema", 2.20),
     ];
     for (idx, name, tau) in presets {
         let selected = (snap.tau_s - tau).abs() < 0.08;
