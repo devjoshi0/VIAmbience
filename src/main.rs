@@ -27,7 +27,12 @@ use viambience::panel::{CompactPanel, PanelAction, PanelSnapshot};
 use viambience::startup::{is_run_on_startup_enabled, set_run_on_startup};
 use viambience::tray::{
     TrayIconKind, TrayState, MENU_ID_OPEN_PANEL, MENU_ID_PAUSE, MENU_ID_QUIT,
-    MENU_ID_REFRESH_MONITORS, MENU_ID_STARTUP, MENU_PREFIX_BRIGHTNESS, MENU_PREFIX_MONITOR,
+    MENU_ID_REFRESH_MONITORS, MENU_ID_STARTUP, MENU_ID_UPDATE, MENU_PREFIX_BRIGHTNESS,
+    MENU_PREFIX_MONITOR,
+};
+use viambience::updater::{
+    check_for_update, cleanup_old_binary, download_and_replace, spawn_relaunched, UpdateInfo,
+    CURRENT_VERSION,
 };
 use tray_icon::menu::MenuEvent;
 use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
@@ -46,6 +51,17 @@ const WM_TRAY_ICON_EVENT: u32 = WM_APP + 3;
 const WM_PANEL_ACTION: u32 = WM_APP + 4;
 const WM_DEVICECHANGE: u32 = 0x0219;
 const WM_DEVICE_CHANGED: u32 = WM_APP + 5;
+const WM_UPDATE_EVENT: u32 = WM_APP + 6;
+
+#[derive(Debug, Clone)]
+enum UpdateEvent {
+    CheckDone {
+        result: Result<Option<UpdateInfo>, String>,
+        manual: bool,
+    },
+    InstallFailed(String),
+    InstallSucceeded,
+}
 
 #[derive(Debug, Clone)]
 enum WorkerCommand {
@@ -1014,9 +1030,28 @@ fn worker_loop(
 }
 
 fn main() {
-    let Some(_instance_guard) = SingleInstanceGuard::try_acquire() else {
-        return;
+    let after_update = std::env::args().any(|a| a == "--after-update");
+    let _instance_guard = if after_update {
+        // Wait briefly for the previous process to finish exiting and release the mutex.
+        let mut acquired = None;
+        for _ in 0..30 {
+            if let Some(g) = SingleInstanceGuard::try_acquire() {
+                acquired = Some(g);
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        match acquired {
+            Some(g) => g,
+            None => return,
+        }
+    } else {
+        match SingleInstanceGuard::try_acquire() {
+            Some(g) => g,
+            None => return,
+        }
     };
+    cleanup_old_binary();
 
     let hwnd = match create_hidden_popup_window() {
         Ok(h) => h,
@@ -1085,6 +1120,9 @@ fn main() {
 
     let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
     let (ui_tx, ui_rx) = mpsc::channel::<UiUpdate>();
+    let (upd_tx, upd_rx) = mpsc::channel::<UpdateEvent>();
+    let mut pending_update: Option<UpdateInfo> = None;
+    let mut update_in_flight = false;
     let (menu_tx, menu_rx) = mpsc::channel::<MenuEvent>();
     let (tray_tx, tray_rx) = mpsc::channel::<TrayIconEvent>();
     let menu_tx = Mutex::new(menu_tx);
@@ -1115,6 +1153,18 @@ fn main() {
     let worker_shared = Arc::clone(&shared);
     let worker = thread::spawn(move || worker_loop(worker_shared, cmd_rx, ui_tx, hwnd_raw));
 
+    // One-shot silent update check shortly after launch (exits immediately, zero idle RAM).
+    let startup_upd_tx = upd_tx.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_secs(3));
+        let result = check_for_update();
+        let _ = startup_upd_tx.send(UpdateEvent::CheckDone {
+            result,
+            manual: false,
+        });
+        wake(hwnd_raw, WM_UPDATE_EVENT);
+    });
+
     let mut msg = MSG::default();
     unsafe {
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -1131,6 +1181,81 @@ fn main() {
             } else if msg.message == WM_DEVICE_CHANGED {
                 let _ = cmd_tx.send(WorkerCommand::RescanDevices);
                 shared.1.notify_all();
+            } else if msg.message == WM_UPDATE_EVENT {
+                while let Ok(evt) = upd_rx.try_recv() {
+                    match evt {
+                        UpdateEvent::CheckDone { result, manual } => match result {
+                            Ok(Some(info)) => {
+                                log_line("update", &format!("update available: {}", info.tag));
+                                tray.set_update_label(
+                                    &format!("Update to {}", info.tag),
+                                    true,
+                                );
+                                {
+                                    let mut s = snap.borrow_mut();
+                                    s.update_version = Some(info.version.clone());
+                                    s.updating = false;
+                                    if manual {
+                                        s.test_message = format!(
+                                            "Update {} available. Click Update in the header.",
+                                            info.tag
+                                        );
+                                        s.test_ok = Some(true);
+                                    }
+                                }
+                                pending_update = Some(info);
+                                panel.update(snap.borrow().clone());
+                            }
+                            Ok(None) => {
+                                pending_update = None;
+                                tray.set_update_label("Check for Updates", true);
+                                let mut s = snap.borrow_mut();
+                                s.update_version = None;
+                                s.updating = false;
+                                if manual {
+                                    s.test_message =
+                                        format!("You're up to date (v{CURRENT_VERSION}).");
+                                    s.test_ok = Some(true);
+                                }
+                                panel.update(snap.borrow().clone());
+                            }
+                            Err(e) => {
+                                log_line("update", &e);
+                                if manual {
+                                    let mut s = snap.borrow_mut();
+                                    s.test_message = e;
+                                    s.test_ok = Some(false);
+                                    panel.update(snap.borrow().clone());
+                                }
+                            }
+                        },
+                        UpdateEvent::InstallFailed(e) => {
+                            update_in_flight = false;
+                            log_line("update", &e);
+                            tray.set_update_label(
+                                pending_update
+                                    .as_ref()
+                                    .map(|u| format!("Update to {}", u.tag))
+                                    .as_deref()
+                                    .unwrap_or("Check for Updates"),
+                                true,
+                            );
+                            let mut s = snap.borrow_mut();
+                            s.updating = false;
+                            s.test_message = e;
+                            s.test_ok = Some(false);
+                            panel.update(snap.borrow().clone());
+                        }
+                        UpdateEvent::InstallSucceeded => {
+                            let (lock, cvar) = &*shared;
+                            let mut guard = lock.lock().unwrap();
+                            guard.quit = true;
+                            guard.paused = false;
+                            cvar.notify_all();
+                            PostQuitMessage(0);
+                        }
+                    }
+                }
             } else if taskbar_created_msg != 0 && msg.message == taskbar_created_msg {
                 tray.recreate_icon();
             } else if msg.message == WM_TRAY_ICON_EVENT {
@@ -1245,6 +1370,36 @@ fn main() {
                                 }
                             }
                             panel.update(snap.borrow().clone());
+                        }
+                        PanelAction::InstallUpdate => {
+                            if !update_in_flight {
+                                if let Some(info) = pending_update.clone() {
+                                    update_in_flight = true;
+                                    tray.set_update_label("Downloading update...", false);
+                                    {
+                                        let mut s = snap.borrow_mut();
+                                        s.updating = true;
+                                        s.test_message =
+                                            format!("Downloading {} from GitHub...", info.tag);
+                                        s.test_ok = None;
+                                    }
+                                    panel.update(snap.borrow().clone());
+                                    let tx = upd_tx.clone();
+                                    thread::spawn(move || {
+                                        let res = download_and_replace(&info)
+                                            .and_then(|path| spawn_relaunched(&path));
+                                        match res {
+                                            Ok(()) => {
+                                                let _ = tx.send(UpdateEvent::InstallSucceeded);
+                                            }
+                                            Err(e) => {
+                                                let _ = tx.send(UpdateEvent::InstallFailed(e));
+                                            }
+                                        }
+                                        wake(hwnd_raw, WM_UPDATE_EVENT);
+                                    });
+                                }
+                            }
                         }
                         PanelAction::CycleMonitor => {
                             monitors = enumerate_monitors();
@@ -1366,6 +1521,46 @@ fn main() {
                             tray.set_startup_checked(target);
                             snap.borrow_mut().run_on_startup = target;
                             panel.update(snap.borrow().clone());
+                        }
+                    } else if id == MENU_ID_UPDATE {
+                        if let Some(info) = pending_update.clone() {
+                            if !update_in_flight {
+                                update_in_flight = true;
+                                tray.set_update_label("Downloading update...", false);
+                                {
+                                    let mut s = snap.borrow_mut();
+                                    s.updating = true;
+                                    s.test_message =
+                                        format!("Downloading {} from GitHub...", info.tag);
+                                    s.test_ok = None;
+                                }
+                                panel.show_near_tray();
+                                panel.update(snap.borrow().clone());
+                                let tx = upd_tx.clone();
+                                thread::spawn(move || {
+                                    let res = download_and_replace(&info)
+                                        .and_then(|path| spawn_relaunched(&path));
+                                    match res {
+                                        Ok(()) => {
+                                            let _ = tx.send(UpdateEvent::InstallSucceeded);
+                                        }
+                                        Err(e) => {
+                                            let _ = tx.send(UpdateEvent::InstallFailed(e));
+                                        }
+                                    }
+                                    wake(hwnd_raw, WM_UPDATE_EVENT);
+                                });
+                            }
+                        } else {
+                            let tx = upd_tx.clone();
+                            thread::spawn(move || {
+                                let result = check_for_update();
+                                let _ = tx.send(UpdateEvent::CheckDone {
+                                    result,
+                                    manual: true,
+                                });
+                                wake(hwnd_raw, WM_UPDATE_EVENT);
+                            });
                         }
                     } else if id == MENU_ID_PAUSE {
                         let (lock, cvar) = &*shared;

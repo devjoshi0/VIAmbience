@@ -2,8 +2,9 @@
 
 Hotfix release fixing **Open Controls** and all system-tray click/menu actions.
 
-## What's Fixed
+## What's Fixed & Added
 - **Fixed tray icon left-click and right-click menu actions doing nothing** (`Open Controls`, `Monitor`, `Brightness`, `Pause / Resume`, `Run on Startup`, `Quit`). `muda`/`tray-icon` skip their default `receiver()` channel whenever `set_event_handler` is installed; events now forward through dedicated channels cleanly.
+- **Built-in one-click auto-updater:** Checks GitHub Releases once in the background after launch (zero new crates, zero idle RAM). When a newer release exists, an **Update** button appears in the panel header and in the right-click tray menu (`Update to v...` / `Check for Updates`). Clicking downloads `VIAmbience.exe`, verifies its `MZ` header and download URL allowlist, swaps the running binary via rename, relaunches cleanly, and cleans up `.old` on startup.
 - Added left double-click support on the tray icon in addition to left single-click.
 
 ---

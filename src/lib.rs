@@ -7,3 +7,4 @@ pub mod mutex;
 pub mod panel;
 pub mod startup;
 pub mod tray;
+pub mod updater;

@@ -49,6 +49,8 @@ pub struct PanelSnapshot {
     pub test_ok: Option<bool>,
     pub flash_safe_active: bool,
     pub flash_min_interval_s: u64,
+    pub update_version: Option<String>,
+    pub updating: bool,
 }
 
 impl Default for PanelSnapshot {
@@ -75,6 +77,8 @@ impl Default for PanelSnapshot {
             test_ok: None,
             flash_safe_active: false,
             flash_min_interval_s: 10,
+            update_version: None,
+            updating: false,
         }
     }
 }
@@ -91,6 +95,7 @@ pub enum PanelAction {
     SetAmbienceMode(u8), // 0=Vivid, 1=Average, 2=Bottom, 3=Cinema
     ToggleAutoBrightness,
     ToggleRunOnStartup,
+    InstallUpdate,
     CycleMonitor,
     SetBrightness(u8),
     SetFadePreset(u8), // 0 = Snappy (0.25s), 1 = Balanced (0.55s), 2 = Cinema (1.10s)
@@ -124,6 +129,7 @@ pub enum HitId {
     Brightness(u8),
     FadePreset(u8),
     ToggleStartup,
+    UpdateBtn,
     HideBtn,
     QuitBtn,
 }
@@ -168,6 +174,9 @@ pub fn hover_description(hit: Option<HitId>) -> &'static str {
         Some(HitId::ToggleStartup) => {
             "Adds or removes VIAmbience in Windows startup (HKCU Run) so it opens in the tray."
         }
+        Some(HitId::UpdateBtn) => {
+            "Downloads the new release from GitHub, replaces this exe, and restarts VIAmbience."
+        }
         Some(HitId::Close) | Some(HitId::HideBtn) => {
             "Hides this panel back to the system tray. Ambience keeps running silently."
         }
@@ -193,6 +202,9 @@ fn pt_in_rect(x: i32, y: i32, r: RECT) -> bool {
 
 fn r_close() -> RECT {
     rect(PANEL_W - 36, 10, 26, 26)
+}
+fn r_update_btn() -> RECT {
+    rect(PANEL_W - 160, 11, 118, 22)
 }
 fn r_test_conn() -> RECT {
     rect(16, 136, 148, 30)
@@ -242,9 +254,12 @@ fn r_quit_btn() -> RECT {
     rect(256, 536, 68, 20)
 }
 
-fn hit_test(x: i32, y: i32, awaiting_verdict: bool) -> Option<HitId> {
+fn hit_test(x: i32, y: i32, awaiting_verdict: bool, has_update: bool) -> Option<HitId> {
     if pt_in_rect(x, y, r_close()) {
         return Some(HitId::Close);
+    }
+    if has_update && pt_in_rect(x, y, r_update_btn()) {
+        return Some(HitId::UpdateBtn);
     }
     if pt_in_rect(x, y, r_test_conn()) {
         return Some(HitId::TestConn);
@@ -543,7 +558,11 @@ unsafe extern "system" fn panel_wnd_proc(
             let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut wr);
             let lx = sx - wr.left;
             let ly = sy - wr.top;
-            if ly < 42 && !pt_in_rect(lx, ly, r_close()) {
+            let has_update = inner.snapshot.update_version.is_some();
+            if ly < 42
+                && !pt_in_rect(lx, ly, r_close())
+                && !(has_update && pt_in_rect(lx, ly, r_update_btn()))
+            {
                 return LRESULT(HTCAPTION as isize);
             }
             LRESULT(HTCLIENT as isize)
@@ -562,7 +581,12 @@ unsafe extern "system" fn panel_wnd_proc(
             }
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let hit = hit_test(x, y, inner.snapshot.awaiting_verdict);
+            let hit = hit_test(
+                x,
+                y,
+                inner.snapshot.awaiting_verdict,
+                inner.snapshot.update_version.is_some(),
+            );
             if hit != inner.hover {
                 inner.hover = hit;
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -585,7 +609,12 @@ unsafe extern "system" fn panel_wnd_proc(
         WM_LBUTTONDOWN => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            if let Some(hit) = hit_test(x, y, inner.snapshot.awaiting_verdict) {
+            if let Some(hit) = hit_test(
+                x,
+                y,
+                inner.snapshot.awaiting_verdict,
+                inner.snapshot.update_version.is_some(),
+            ) {
                 let action = match hit {
                     HitId::Close | HitId::HideBtn => PanelAction::Close,
                     HitId::QuitBtn => PanelAction::Quit,
@@ -600,6 +629,7 @@ unsafe extern "system" fn panel_wnd_proc(
                     HitId::Brightness(l) => PanelAction::SetBrightness(l),
                     HitId::FadePreset(p) => PanelAction::SetFadePreset(p),
                     HitId::ToggleStartup => PanelAction::ToggleRunOnStartup,
+                    HitId::UpdateBtn => PanelAction::InstallUpdate,
                 };
                 (inner.on_action)(action);
             }
@@ -713,10 +743,28 @@ unsafe fn paint_panel(hdc: HDC, snap: &PanelSnapshot, hover: Option<HitId>, font
     draw_text(
         hdc,
         "VIAMBIENCE",
-        rect(16, 12, 220, 22),
+        rect(16, 12, 160, 22),
         RGB_TEXT,
         (DT_LEFT | DT_VCENTER | DT_SINGLELINE).0,
     );
+    if let Some(ver) = &snap.update_version {
+        SelectObject(hdc, fonts.label.into());
+        let label = if snap.updating {
+            "Updating...".to_string()
+        } else {
+            format!("Update {ver}")
+        };
+        let bg = if snap.updating {
+            RGB_SURFACE
+        } else if hover == Some(HitId::UpdateBtn) {
+            colorref(0xE0, 0xAC, 0x5E)
+        } else {
+            RGB_AMBER
+        };
+        let fg = if snap.updating { RGB_MUTED } else { RGB_BG };
+        draw_button(hdc, r_update_btn(), &label, bg, RGB_BORDER, fg);
+        SelectObject(hdc, fonts.title.into());
+    }
     let close_bg = if hover == Some(HitId::Close) {
         RGB_SURFACE_HOVER
     } else {
@@ -1137,6 +1185,7 @@ mod tests {
             HitId::FadePreset(1),
             HitId::FadePreset(2),
             HitId::ToggleStartup,
+            HitId::UpdateBtn,
             HitId::TestConn,
             HitId::TestTeal,
         ] {

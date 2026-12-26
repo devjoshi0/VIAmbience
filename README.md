@@ -24,6 +24,7 @@ Download `VIAmbience.exe` from the [GitHub Releases](https://github.com/devjoshi
 
 ## Controls & Hover Help
 Hover any control inside the panel to see a short description of what it does:
+- **Update button (header & tray menu)** - Automatically checks GitHub Releases on launch (zero idle RAM) and lets you download, verify, replace, and restart in one click.
 - **Test Connection** - Read-only VIA `0x08` GET check with stale-report draining, echo verification, and retry for wireless wake-up. Zero writes.
 - **Test Color (Teal)** - Sends one static teal `0x07` packet (no save) and pauses streaming so you can power-cycle and mark `Reverted (Safe)` or `Persisted (Flash)`.
 - **Screen Ambience (`ON` / `OFF`)** - Syncs keyboard color to your selected monitor in real time.

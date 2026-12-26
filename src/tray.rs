@@ -8,6 +8,7 @@ use crate::config::MAX_BRIGHTNESS;
 pub const MENU_ID_OPEN_PANEL: &str = "open_panel";
 pub const MENU_ID_REFRESH_MONITORS: &str = "refresh_monitors";
 pub const MENU_ID_STARTUP: &str = "startup_toggle";
+pub const MENU_ID_UPDATE: &str = "check_or_install_update";
 pub const MENU_ID_PAUSE: &str = "pause_toggle";
 pub const MENU_ID_QUIT: &str = "quit";
 pub const MENU_PREFIX_MONITOR: &str = "monitor:";
@@ -68,6 +69,7 @@ pub struct TrayState {
     monitor_items: HashMap<String, CheckMenuItem>,
     brightness_items: Vec<CheckMenuItem>,
     startup_item: CheckMenuItem,
+    update_item: MenuItem,
     pause_item: MenuItem,
     icon_kind: TrayIconKind,
 }
@@ -123,6 +125,9 @@ impl TrayState {
         );
         menu.append(&startup_item).map_err(|e| e.to_string())?;
 
+        let update_item = MenuItem::with_id(MENU_ID_UPDATE, "Check for Updates", true, None);
+        menu.append(&update_item).map_err(|e| e.to_string())?;
+
         menu.append(&PredefinedMenuItem::separator())
             .map_err(|e| e.to_string())?;
 
@@ -145,6 +150,7 @@ impl TrayState {
             monitor_items,
             brightness_items,
             startup_item,
+            update_item,
             pause_item,
             icon_kind,
         })
@@ -170,6 +176,11 @@ impl TrayState {
 
     pub fn set_startup_checked(&self, enabled: bool) {
         self.startup_item.set_checked(enabled);
+    }
+
+    pub fn set_update_label(&self, label: &str, enabled: bool) {
+        self.update_item.set_text(label);
+        self.update_item.set_enabled(enabled);
     }
 
     pub fn set_brightness_checked(&self, level: u8) {
