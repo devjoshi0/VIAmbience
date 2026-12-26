@@ -1085,11 +1085,23 @@ fn main() {
 
     let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
     let (ui_tx, ui_rx) = mpsc::channel::<UiUpdate>();
+    let (menu_tx, menu_rx) = mpsc::channel::<MenuEvent>();
+    let (tray_tx, tray_rx) = mpsc::channel::<TrayIconEvent>();
+    let menu_tx = Mutex::new(menu_tx);
+    let tray_tx = Mutex::new(tray_tx);
 
-    MenuEvent::set_event_handler(Some(move |_evt| {
+    // Forward events through our own channels because `set_event_handler(Some(...))`
+    // bypasses `MenuEvent::receiver()` and `TrayIconEvent::receiver()` in muda/tray-icon.
+    MenuEvent::set_event_handler(Some(move |evt| {
+        if let Ok(tx) = menu_tx.lock() {
+            let _ = tx.send(evt);
+        }
         wake(hwnd_raw, WM_TRAY_MENU_EVENT);
     }));
-    TrayIconEvent::set_event_handler(Some(move |_evt| {
+    TrayIconEvent::set_event_handler(Some(move |evt| {
+        if let Ok(tx) = tray_tx.lock() {
+            let _ = tx.send(evt);
+        }
         wake(hwnd_raw, WM_TRAY_ICON_EVENT);
     }));
 
@@ -1122,14 +1134,20 @@ fn main() {
             } else if taskbar_created_msg != 0 && msg.message == taskbar_created_msg {
                 tray.recreate_icon();
             } else if msg.message == WM_TRAY_ICON_EVENT {
-                while let Ok(evt) = TrayIconEvent::receiver().try_recv() {
-                    if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } = evt
-                    {
-                        panel.toggle_near_tray();
+                while let Ok(evt) = tray_rx.try_recv() {
+                    match evt {
+                        TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        }
+                        | TrayIconEvent::DoubleClick {
+                            button: MouseButton::Left,
+                            ..
+                        } => {
+                            panel.toggle_near_tray();
+                        }
+                        _ => {}
                     }
                 }
             } else if msg.message == WM_PANEL_ACTION {
@@ -1331,7 +1349,7 @@ fn main() {
                 }
                 panel.update(snap.borrow().clone());
             } else if msg.message == WM_TRAY_MENU_EVENT {
-                while let Ok(event) = MenuEvent::receiver().try_recv() {
+                while let Ok(event) = menu_rx.try_recv() {
                     let id = event.id.0.as_str();
                     if id == MENU_ID_OPEN_PANEL {
                         panel.show_near_tray();

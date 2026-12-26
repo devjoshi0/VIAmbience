@@ -1,3 +1,13 @@
+# VIAmbience v0.1.0 Beta 2 (`v0.1.0-beta.2`)
+
+Hotfix release fixing **Open Controls** and all system-tray click/menu actions.
+
+## What's Fixed
+- **Fixed tray icon left-click and right-click menu actions doing nothing** (`Open Controls`, `Monitor`, `Brightness`, `Pause / Resume`, `Run on Startup`, `Quit`). `muda`/`tray-icon` skip their default `receiver()` channel whenever `set_event_handler` is installed; events now forward through dedicated channels cleanly.
+- Added left double-click support on the tray icon in addition to left single-click.
+
+---
+
 # VIAmbience v0.1.0 Beta (`v0.1.0-beta.1`)
 
 Lightweight Windows system-tray app in Rust for calm, screen-synced ambient RGB lighting on **VIA-compatible mechanical keyboards** (wired USB, 2.4 GHz dongle, and Bluetooth).
