@@ -2,7 +2,7 @@ use hidapi::{BusType, HidApi, HidDevice};
 use std::ffi::CString;
 use std::time::{Duration, Instant};
 
-use crate::config::{Config, ProbeMode};
+use crate::config::{Config, ProbeMode, ViaProfile};
 
 pub const VIA_USAGE_PAGE: u16 = 0xFF60;
 pub const VIA_USAGE: u16 = 0x61;
@@ -11,6 +11,7 @@ pub const VIA_REPORT_LEN: usize = 33; // 1 byte report ID (0x00) + 32 byte paylo
 pub const VIA_CMD_CUSTOM_SET_VALUE: u8 = 0x07;
 pub const VIA_CMD_CUSTOM_GET_VALUE: u8 = 0x08;
 pub const VIA_CMD_CUSTOM_SAVE: u8 = 0x09;
+pub const VIA_CHANNEL_RGBLIGHT: u8 = 0x02;
 pub const VIA_CHANNEL_RGB_MATRIX: u8 = 0x03;
 
 pub const VIA_ID_BRIGHTNESS: u8 = 0x01;
@@ -21,12 +22,14 @@ pub const VIA_LIGHT_MODE_STATIC: u8 = 0x06;
 pub const USB_MAX_HZ: u32 = 10;
 pub const WIRELESS_24G_MAX_HZ: u32 = 3;
 pub const BLUETOOTH_MAX_HZ: u32 = 2;
+pub const OPENRGB_MAX_HZ: u32 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Transport {
     Usb,
     Wireless24g,
     Bluetooth,
+    OpenRgb,
 }
 
 impl Transport {
@@ -35,6 +38,7 @@ impl Transport {
             Self::Usb => "USB",
             Self::Wireless24g => "2.4G",
             Self::Bluetooth => "Bluetooth",
+            Self::OpenRgb => "OpenRGB",
         }
     }
 
@@ -43,12 +47,14 @@ impl Transport {
             Self::Usb => USB_MAX_HZ,
             Self::Wireless24g => WIRELESS_24G_MAX_HZ,
             Self::Bluetooth => BLUETOOTH_MAX_HZ,
+            Self::OpenRgb => OPENRGB_MAX_HZ,
         }
     }
 
     pub fn rank(&self) -> u8 {
         match self {
-            Self::Usb => 2,
+            Self::Usb => 3,
+            Self::OpenRgb => 2,
             Self::Wireless24g => 1,
             Self::Bluetooth => 0,
         }
@@ -60,7 +66,7 @@ impl Transport {
 
     pub fn cinema_min_interval(&self) -> Duration {
         match self {
-            Self::Usb => self.min_send_interval(),
+            Self::Usb | Self::OpenRgb => self.min_send_interval(),
             Self::Wireless24g => Duration::from_millis(160),
             Self::Bluetooth => Duration::from_millis(350),
         }
@@ -69,14 +75,14 @@ impl Transport {
     pub fn query_timeout_ms(&self) -> i32 {
         match self {
             Self::Bluetooth => 750,
-            Self::Usb | Self::Wireless24g => 400,
+            Self::Usb | Self::Wireless24g | Self::OpenRgb => 400,
         }
     }
 
     pub fn query_attempts(&self) -> u8 {
         match self {
             Self::Bluetooth => 3,
-            Self::Usb | Self::Wireless24g => 2,
+            Self::Usb | Self::Wireless24g | Self::OpenRgb => 2,
         }
     }
 }
@@ -237,49 +243,73 @@ pub fn select_preferred_device(
 }
 
 /// Build a 33-byte VIA v3 `id_custom_set_value` packet (never emits `id_custom_save` 0x09).
-pub fn build_set_effect_packet(effect_id: u8) -> [u8; VIA_REPORT_LEN] {
+pub fn build_set_effect_packet_for(channel_id: u8, effect_id: u8) -> [u8; VIA_REPORT_LEN] {
     let mut buf = [0u8; VIA_REPORT_LEN];
     buf[1] = VIA_CMD_CUSTOM_SET_VALUE;
-    buf[2] = VIA_CHANNEL_RGB_MATRIX;
+    buf[2] = channel_id;
     buf[3] = VIA_ID_EFFECT;
     buf[4] = effect_id;
     buf
 }
 
-pub fn build_set_brightness_packet(level: u8) -> [u8; VIA_REPORT_LEN] {
+pub fn build_set_effect_packet(effect_id: u8) -> [u8; VIA_REPORT_LEN] {
+    build_set_effect_packet_for(VIA_CHANNEL_RGB_MATRIX, effect_id)
+}
+
+pub fn build_set_brightness_packet_for(
+    channel_id: u8,
+    raw_level: u8,
+    max_brightness: u8,
+) -> [u8; VIA_REPORT_LEN] {
     let mut buf = [0u8; VIA_REPORT_LEN];
     buf[1] = VIA_CMD_CUSTOM_SET_VALUE;
-    buf[2] = VIA_CHANNEL_RGB_MATRIX;
+    buf[2] = channel_id;
     buf[3] = VIA_ID_BRIGHTNESS;
-    buf[4] = level.min(9);
+    buf[4] = raw_level.min(max_brightness);
     buf
 }
 
-pub fn build_set_color_packet(hue: u8, sat: u8) -> [u8; VIA_REPORT_LEN] {
+pub fn build_set_brightness_packet(level: u8) -> [u8; VIA_REPORT_LEN] {
+    build_set_brightness_packet_for(VIA_CHANNEL_RGB_MATRIX, level, 9)
+}
+
+pub fn build_set_color_packet_for(channel_id: u8, hue: u8, sat: u8) -> [u8; VIA_REPORT_LEN] {
     let mut buf = [0u8; VIA_REPORT_LEN];
     buf[1] = VIA_CMD_CUSTOM_SET_VALUE;
-    buf[2] = VIA_CHANNEL_RGB_MATRIX;
+    buf[2] = channel_id;
     buf[3] = VIA_ID_COLOR;
     buf[4] = hue;
     buf[5] = sat;
     buf
 }
 
-pub fn build_get_value_packet(value_id: u8) -> [u8; VIA_REPORT_LEN] {
+pub fn build_set_color_packet(hue: u8, sat: u8) -> [u8; VIA_REPORT_LEN] {
+    build_set_color_packet_for(VIA_CHANNEL_RGB_MATRIX, hue, sat)
+}
+
+pub fn build_get_value_packet_for(channel_id: u8, value_id: u8) -> [u8; VIA_REPORT_LEN] {
     let mut buf = [0u8; VIA_REPORT_LEN];
     buf[1] = VIA_CMD_CUSTOM_GET_VALUE;
-    buf[2] = VIA_CHANNEL_RGB_MATRIX;
+    buf[2] = channel_id;
     buf[3] = value_id;
     buf
 }
 
+pub fn build_get_value_packet(value_id: u8) -> [u8; VIA_REPORT_LEN] {
+    build_get_value_packet_for(VIA_CHANNEL_RGB_MATRIX, value_id)
+}
+
 /// Parse a VIA `id_custom_get_value` (0x08) response packet and return the payload bytes
-/// immediately following `[0x08, 0x03, expected_value_id]`.
+/// immediately following `[0x08, expected_channel_id, expected_value_id]`.
 /// Supports both unprefixed 32-byte Windows HID replies and report-ID-prefixed 33-byte replies.
-pub fn parse_via_get_response(resp: &[u8], expected_value_id: u8) -> Option<&[u8]> {
+pub fn parse_via_get_response_for(
+    resp: &[u8],
+    expected_channel_id: u8,
+    expected_value_id: u8,
+) -> Option<&[u8]> {
     if resp.len() >= 4
         && resp[0] == VIA_CMD_CUSTOM_GET_VALUE
-        && resp[1] == VIA_CHANNEL_RGB_MATRIX
+        && resp[1] == expected_channel_id
         && resp[2] == expected_value_id
     {
         return Some(&resp[3..]);
@@ -287,12 +317,16 @@ pub fn parse_via_get_response(resp: &[u8], expected_value_id: u8) -> Option<&[u8
     if resp.len() >= 5
         && resp[0] == 0x00
         && resp[1] == VIA_CMD_CUSTOM_GET_VALUE
-        && resp[2] == VIA_CHANNEL_RGB_MATRIX
+        && resp[2] == expected_channel_id
         && resp[3] == expected_value_id
     {
         return Some(&resp[4..]);
     }
     None
+}
+
+pub fn parse_via_get_response(resp: &[u8], expected_value_id: u8) -> Option<&[u8]> {
+    parse_via_get_response_for(resp, VIA_CHANNEL_RGB_MATRIX, expected_value_id)
 }
 
 /// Swappable sink trait so alternative RAM-only vendor protocols can replace VIA Raw HID cleanly.
@@ -314,11 +348,25 @@ pub trait KeyboardSink {
 
 pub struct ViaHidSink {
     candidate: HidCandidate,
+    profile: ViaProfile,
     device: HidDevice,
 }
 
 impl ViaHidSink {
     pub fn open_candidate(api: &HidApi, candidate: &HidCandidate) -> Result<Self, String> {
+        let profile = if candidate.vid == 0x320F {
+            ViaProfile::telink_discrete()
+        } else {
+            ViaProfile::qmk_rgb_matrix()
+        };
+        Self::open_with_profile(api, candidate, profile)
+    }
+
+    pub fn open_with_profile(
+        api: &HidApi,
+        candidate: &HidCandidate,
+        profile: ViaProfile,
+    ) -> Result<Self, String> {
         let device = api.open_path(&candidate.path).map_err(|e| {
             format!(
                 "failed to open {} ({:04x}:{:04x}) HID path: {e}",
@@ -329,12 +377,21 @@ impl ViaHidSink {
         })?;
         Ok(Self {
             candidate: candidate.clone(),
+            profile: profile.sanitized(),
             device,
         })
     }
 
     pub fn candidate(&self) -> &HidCandidate {
         &self.candidate
+    }
+
+    pub fn profile(&self) -> ViaProfile {
+        self.profile
+    }
+
+    pub fn set_profile(&mut self, profile: ViaProfile) {
+        self.profile = profile.sanitized();
     }
 
     pub fn write_packet(&self, pkt: &[u8; VIA_REPORT_LEN]) -> Result<(), String> {
@@ -347,11 +404,14 @@ impl ViaHidSink {
             .map_err(|e| format!("HID write failed: {e}"))
     }
 
-    /// Query one VIA RGB Matrix value with echo validation and one retry for wireless wake-up.
-    /// Avoids pre-write `CancelIo` reads on Windows overlapped HID handles; skips stale packets
-    /// inside the read loop instead.
-    pub fn query_value(&self, value_id: u8, timeout_ms: i32) -> Result<Vec<u8>, String> {
-        let req = build_get_value_packet(value_id);
+    /// Query one VIA RGB value on an explicit channel with echo validation and wake-up retry.
+    pub fn query_value_for(
+        &self,
+        channel_id: u8,
+        value_id: u8,
+        timeout_ms: i32,
+    ) -> Result<Vec<u8>, String> {
+        let req = build_get_value_packet_for(channel_id, value_id);
         let timeout_ms = timeout_ms.max(self.candidate.transport.query_timeout_ms());
         let attempts = self.candidate.transport.query_attempts();
         let mut last_err = String::from("no VIA reply (timeout)");
@@ -372,7 +432,7 @@ impl ViaHidSink {
                 if n == 0 {
                     break;
                 }
-                if parse_via_get_response(&resp[..n], value_id).is_some() {
+                if parse_via_get_response_for(&resp[..n], channel_id, value_id).is_some() {
                     return Ok(resp[..n].to_vec());
                 }
                 last_err = format!(
@@ -388,18 +448,21 @@ impl ViaHidSink {
         Err(last_err)
     }
 
-    /// Read-only connection check (0x08 GET only, zero writes to lighting state).
-    pub fn read_device_state(&self) -> Result<DeviceReadback, String> {
-        let timeout_ms = self.candidate.transport.query_timeout_ms();
-        let bri_resp = self.query_value(VIA_ID_BRIGHTNESS, timeout_ms)?;
-        let eff_resp = self.query_value(VIA_ID_EFFECT, timeout_ms)?;
-        let col_resp = self.query_value(VIA_ID_COLOR, timeout_ms)?;
+    pub fn query_value(&self, value_id: u8, timeout_ms: i32) -> Result<Vec<u8>, String> {
+        self.query_value_for(self.profile.channel_id, value_id, timeout_ms)
+    }
 
-        let bri_data = parse_via_get_response(&bri_resp, VIA_ID_BRIGHTNESS)
+    fn read_on_channel(&self, channel_id: u8) -> Result<DeviceReadback, String> {
+        let timeout_ms = self.candidate.transport.query_timeout_ms();
+        let bri_resp = self.query_value_for(channel_id, VIA_ID_BRIGHTNESS, timeout_ms)?;
+        let eff_resp = self.query_value_for(channel_id, VIA_ID_EFFECT, timeout_ms)?;
+        let col_resp = self.query_value_for(channel_id, VIA_ID_COLOR, timeout_ms)?;
+
+        let bri_data = parse_via_get_response_for(&bri_resp, channel_id, VIA_ID_BRIGHTNESS)
             .ok_or_else(|| "invalid VIA brightness reply".to_string())?;
-        let eff_data = parse_via_get_response(&eff_resp, VIA_ID_EFFECT)
+        let eff_data = parse_via_get_response_for(&eff_resp, channel_id, VIA_ID_EFFECT)
             .ok_or_else(|| "invalid VIA effect reply".to_string())?;
-        let col_data = parse_via_get_response(&col_resp, VIA_ID_COLOR)
+        let col_data = parse_via_get_response_for(&col_resp, channel_id, VIA_ID_COLOR)
             .ok_or_else(|| "invalid VIA color reply".to_string())?;
 
         if bri_data.is_empty() || eff_data.is_empty() || col_data.len() < 2 {
@@ -411,11 +474,47 @@ impl ViaHidSink {
             pid: self.candidate.pid,
             name: self.candidate.display_name(),
             transport: self.candidate.transport,
+            channel_id,
             brightness: bri_data[0],
             effect: eff_data[0],
             hue: col_data[0],
             sat: col_data[1],
         })
+    }
+
+    /// Read-only connection check (0x08 GET only, zero writes to lighting state).
+    pub fn read_device_state(&self) -> Result<DeviceReadback, String> {
+        self.read_on_channel(self.profile.channel_id)
+    }
+
+    /// Auto-detect lighting channel (RGB Matrix Ch3 -> RGBLight Ch2) and QMK 0-255 brightness scale.
+    pub fn read_device_state_auto(&mut self) -> Result<(DeviceReadback, ViaProfile), String> {
+        let primary = self.profile.channel_id;
+        let rb = match self.read_on_channel(primary) {
+            Ok(rb) => rb,
+            Err(first_err) => {
+                if primary == VIA_CHANNEL_RGB_MATRIX {
+                    match self.read_on_channel(VIA_CHANNEL_RGBLIGHT) {
+                        Ok(rb2) => rb2,
+                        Err(_) => return Err(first_err),
+                    }
+                } else {
+                    return Err(first_err);
+                }
+            }
+        };
+
+        let mut detected = self.profile;
+        if rb.channel_id != detected.channel_id {
+            detected.channel_id = rb.channel_id;
+            detected.static_effect_id = 1;
+            detected.max_brightness = 255;
+        }
+        if rb.brightness > 9 {
+            detected.max_brightness = 255;
+        }
+        self.profile = detected;
+        Ok((rb, detected))
     }
 }
 
@@ -425,6 +524,7 @@ pub struct DeviceReadback {
     pub pid: u16,
     pub name: String,
     pub transport: Transport,
+    pub channel_id: u8,
     pub brightness: u8,
     pub effect: u8,
     pub hue: u8,
@@ -437,15 +537,23 @@ impl KeyboardSink for ViaHidSink {
     }
 
     fn set_static_mode(&mut self) -> Result<(), String> {
-        self.write_packet(&build_set_effect_packet(VIA_LIGHT_MODE_STATIC))
+        self.write_packet(&build_set_effect_packet_for(
+            self.profile.channel_id,
+            self.profile.static_effect_id,
+        ))
     }
 
     fn set_brightness(&mut self, level: u8) -> Result<(), String> {
-        self.write_packet(&build_set_brightness_packet(level))
+        let hw = self.profile.scale_brightness(level);
+        self.write_packet(&build_set_brightness_packet_for(
+            self.profile.channel_id,
+            hw,
+            self.profile.max_brightness,
+        ))
     }
 
     fn set_color(&mut self, hue: u8, sat: u8) -> Result<(), String> {
-        self.write_packet(&build_set_color_packet(hue, sat))
+        self.write_packet(&build_set_color_packet_for(self.profile.channel_id, hue, sat))
     }
 }
 

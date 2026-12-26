@@ -159,6 +159,7 @@ fn run_probe_for_device(
             mode,
             verified_at: iso_like_timestamp(),
             firmware_note: note,
+            profile: None,
         },
     );
     config

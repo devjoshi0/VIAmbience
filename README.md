@@ -15,12 +15,13 @@ Download `VIAmbience.exe` from the [GitHub Releases](https://github.com/devjoshi
 4. Click **Test Color (Teal)**, power-cycle the keyboard, and choose **Reverted (Safe)** or **Persisted (Flash)**. Once marked RAM-only, streaming unlocks permanently for that `VID:PID`.
 
 ## Compatibility & Safety
-- Automatically discovers any connected keyboard exposing the standard **VIA Raw HID interface (`0xFF60:0x61`)** across wired USB, 2.4 GHz dongles, and Bluetooth (Classic HID and BLE HOGP).
-- Rate caps and capture pacing adapt automatically per transport: **USB (10 Hz)**, **2.4 GHz (3 Hz / 6 Hz Cinema)**, and **Bluetooth (2 Hz / 3 Hz Cinema)** to save CPU and battery.
-- When multiple transports are available at the same safety status, VIAmbience prefers **USB > 2.4G > Bluetooth**.
+- **Tier 1 (Universal QMK/VIA):** Automatically discovers any connected keyboard exposing **VIA Raw HID (`0xFF60:0x61`)** across wired USB, 2.4 GHz dongles, and Bluetooth. Supports **RGB Matrix (Ch3)** and **RGBLight (Ch2)**, **0-255 QMK** and **0-9 discrete** brightness scaling, and a one-click **Load JSON** button for sideloaded VIA definitions (Yunzii B75 Pro Max/V2, Keychron, NuPhy, Epomaker, MonsGeek, Akko, Elecfox, etc.).
+- **Tier 2 (OpenRGB Direct Mode):** If no VIA keyboard is active and OpenRGB's SDK Server is running on `127.0.0.1:6742`, VIAmbience connects automatically in RAM-only **Direct Mode** (supporting Razer, Corsair, Logitech, SteelSeries, ASUS, Redragon, SonixQMK, and OpenRGB-flashed Yunzii boards).
+- Rate caps and capture pacing adapt automatically per transport: **USB / OpenRGB (10 Hz)**, **2.4 GHz (3 Hz / 6 Hz Cinema)**, and **Bluetooth (2 Hz / 3 Hz Cinema)** to save CPU and battery.
+- When multiple transports are available at the same safety status, VIAmbience prefers **USB > OpenRGB > 2.4G > Bluetooth**.
 - Note: some tri-mode keyboard firmwares disable VIA Raw HID (`0xFF60:0x61`) in Bluetooth mode; if so, switch to 2.4 GHz or wired USB.
 - Never sends `id_custom_save` (`0x09`) during runtime streaming.
-- Per-`VID:PID` safety gate blocks continuous streaming until you verify the keyboard is RAM-only using `Test Color (Teal)` and a quick power-cycle check.
+- Per-`VID:PID` safety gate blocks continuous VIA writes until you verify the keyboard is RAM-only using `Test Color (Teal)` and a quick power-cycle check.
 
 ## Controls & Hover Help
 Hover any control inside the panel to see a short description of what it does:

@@ -24,7 +24,7 @@ use crate::color::hs_to_rgb_u8;
 use crate::config::{AmbienceMode, ProbeMode};
 
 pub const PANEL_W: i32 = 340;
-pub const PANEL_H: i32 = 562;
+pub const PANEL_H: i32 = 592;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PanelSnapshot {
@@ -41,6 +41,7 @@ pub struct PanelSnapshot {
     pub run_on_startup: bool,
     pub live_brightness: u8,
     pub monitor_label: String,
+    pub profile_label: String,
     pub brightness: u8,
     pub tau_s: f32,
     pub test_message: String,
@@ -69,6 +70,7 @@ impl Default for PanelSnapshot {
             run_on_startup: false,
             live_brightness: 5,
             monitor_label: "Primary monitor".into(),
+            profile_label: "QMK (0-255, FX 1)".into(),
             brightness: 5,
             tau_s: 0.55,
             test_message: "Auto-detecting VIA keyboard (USB, 2.4G, or Bluetooth)...".into(),
@@ -97,6 +99,8 @@ pub enum PanelAction {
     ToggleRunOnStartup,
     InstallUpdate,
     CycleMonitor,
+    CycleProfile,
+    LoadViaJson,
     SetBrightness(u8),
     SetFadePreset(u8), // 0 = Snappy (0.25s), 1 = Balanced (0.55s), 2 = Cinema (1.10s)
 }
@@ -126,6 +130,8 @@ pub enum HitId {
     AmbienceMode(u8),
     ToggleAutoBrightness,
     CycleMonitor,
+    CycleProfile,
+    LoadViaJson,
     Brightness(u8),
     FadePreset(u8),
     ToggleStartup,
@@ -167,6 +173,12 @@ pub fn hover_description(hit: Option<HitId>) -> &'static str {
         }
         Some(HitId::CycleMonitor) => {
             "Click to cycle which attached monitor is sampled for ambient color."
+        }
+        Some(HitId::CycleProfile) => {
+            "Cycles lighting protocol: QMK (0-255, FX 1), Discrete (0-9, FX 6), or RGBLight (Ch2)."
+        }
+        Some(HitId::LoadViaJson) => {
+            "Loads a brand VIA .json file to auto-set channel, brightness range, and static effect."
         }
         Some(HitId::Brightness(_)) => {
             "Sets max hardware brightness (0-9). Auto-Dim scales between 0 and this cap."
@@ -232,26 +244,32 @@ fn r_auto_brightness() -> RECT {
 fn r_cycle_monitor() -> RECT {
     rect(16, 346, 308, 26)
 }
+fn r_cycle_profile() -> RECT {
+    rect(16, 378, 224, 24)
+}
+fn r_load_json() -> RECT {
+    rect(246, 378, 78, 24)
+}
 fn r_brightness_seg(level: u8) -> RECT {
     let total_w = 308;
     let gap = 4;
     let seg_w = (total_w - gap * 9) / 10;
     let x = 16 + (level as i32) * (seg_w + gap);
-    rect(x, 398, seg_w, 18)
+    rect(x, 428, seg_w, 18)
 }
 fn r_fade_preset(idx: u8) -> RECT {
     let w = 98;
     let gap = 7;
-    rect(16 + (idx as i32) * (w + gap), 424, w, 24)
+    rect(16 + (idx as i32) * (w + gap), 454, w, 24)
 }
 fn r_toggle_startup() -> RECT {
-    rect(248, 456, 76, 24)
+    rect(248, 486, 76, 24)
 }
 fn r_hide_btn() -> RECT {
-    rect(16, 536, 148, 20)
+    rect(16, 566, 148, 20)
 }
 fn r_quit_btn() -> RECT {
-    rect(256, 536, 68, 20)
+    rect(256, 566, 68, 20)
 }
 
 fn hit_test(x: i32, y: i32, awaiting_verdict: bool, has_update: bool) -> Option<HitId> {
@@ -288,6 +306,12 @@ fn hit_test(x: i32, y: i32, awaiting_verdict: bool, has_update: bool) -> Option<
     }
     if pt_in_rect(x, y, r_cycle_monitor()) {
         return Some(HitId::CycleMonitor);
+    }
+    if pt_in_rect(x, y, r_cycle_profile()) {
+        return Some(HitId::CycleProfile);
+    }
+    if pt_in_rect(x, y, r_load_json()) {
+        return Some(HitId::LoadViaJson);
     }
     for level in 0..=9u8 {
         if pt_in_rect(x, y, r_brightness_seg(level)) {
@@ -626,6 +650,8 @@ unsafe extern "system" fn panel_wnd_proc(
                     HitId::AmbienceMode(m) => PanelAction::SetAmbienceMode(m),
                     HitId::ToggleAutoBrightness => PanelAction::ToggleAutoBrightness,
                     HitId::CycleMonitor => PanelAction::CycleMonitor,
+                    HitId::CycleProfile => PanelAction::CycleProfile,
+                    HitId::LoadViaJson => PanelAction::LoadViaJson,
                     HitId::Brightness(l) => PanelAction::SetBrightness(l),
                     HitId::FadePreset(p) => PanelAction::SetFadePreset(p),
                     HitId::ToggleStartup => PanelAction::ToggleRunOnStartup,
@@ -1039,6 +1065,33 @@ unsafe fn paint_panel(hdc: HDC, snap: &PanelSnapshot, hover: Option<HitId>, font
         RGB_TEXT,
     );
 
+    // VIA profile preset & JSON loader row
+    SelectObject(hdc, fonts.label.into());
+    draw_button(
+        hdc,
+        r_cycle_profile(),
+        &format!("Profile: {}", snap.profile_label),
+        if hover == Some(HitId::CycleProfile) {
+            RGB_SURFACE_HOVER
+        } else {
+            RGB_SURFACE
+        },
+        RGB_BORDER,
+        RGB_TEXT,
+    );
+    draw_button(
+        hdc,
+        r_load_json(),
+        "Load JSON",
+        if hover == Some(HitId::LoadViaJson) {
+            RGB_SURFACE_HOVER
+        } else {
+            RGB_SURFACE
+        },
+        RGB_BORDER,
+        RGB_TEXT,
+    );
+
     // Brightness discrete segments 0..=9
     SelectObject(hdc, fonts.body.into());
     let bri_title = if snap.auto_brightness {
@@ -1049,7 +1102,7 @@ unsafe fn paint_panel(hdc: HDC, snap: &PanelSnapshot, hover: Option<HitId>, font
     draw_text(
         hdc,
         bri_title,
-        rect(16, 378, 160, 18),
+        rect(16, 408, 160, 18),
         RGB_TEXT,
         (DT_LEFT | DT_VCENTER | DT_SINGLELINE).0,
     );
@@ -1062,7 +1115,7 @@ unsafe fn paint_panel(hdc: HDC, snap: &PanelSnapshot, hover: Option<HitId>, font
     draw_text(
         hdc,
         &bri_val,
-        rect(176, 378, 148, 18),
+        rect(176, 408, 148, 18),
         RGB_MUTED,
         (DT_RIGHT | DT_VCENTER | DT_SINGLELINE).0,
     );
@@ -1105,7 +1158,7 @@ unsafe fn paint_panel(hdc: HDC, snap: &PanelSnapshot, hover: Option<HitId>, font
     draw_text(
         hdc,
         "Run on Startup",
-        rect(16, 458, 210, 20),
+        rect(16, 488, 210, 20),
         RGB_TEXT,
         (DT_LEFT | DT_VCENTER | DT_SINGLELINE).0,
     );
@@ -1126,19 +1179,19 @@ unsafe fn paint_panel(hdc: HDC, snap: &PanelSnapshot, hover: Option<HitId>, font
     draw_button(hdc, r_toggle_startup(), st_label, st_bg, RGB_BORDER, st_fg);
 
     // Flicker-free inline hover description strip
-    draw_hline(hdc, 0, PANEL_W, 486, RGB_BORDER);
-    fill_rect(hdc, rect(1, 487, PANEL_W - 2, 44), RGB_SURFACE);
+    draw_hline(hdc, 0, PANEL_W, 516, RGB_BORDER);
+    fill_rect(hdc, rect(1, 517, PANEL_W - 2, 44), RGB_SURFACE);
     SelectObject(hdc, fonts.body.into());
     draw_text(
         hdc,
         hover_description(hover),
-        rect(16, 491, 308, 36),
+        rect(16, 521, 308, 36),
         RGB_MUTED,
         (DT_LEFT | DT_WORDBREAK).0,
     );
 
     // Footer
-    draw_hline(hdc, 0, PANEL_W, 532, RGB_BORDER);
+    draw_hline(hdc, 0, PANEL_W, 562, RGB_BORDER);
     SelectObject(hdc, fonts.body.into());
     let hide_fg = if hover == Some(HitId::HideBtn) {
         RGB_TEXT
@@ -1184,6 +1237,8 @@ mod tests {
             HitId::FadePreset(0),
             HitId::FadePreset(1),
             HitId::FadePreset(2),
+            HitId::CycleProfile,
+            HitId::LoadViaJson,
             HitId::ToggleStartup,
             HitId::UpdateBtn,
             HitId::TestConn,

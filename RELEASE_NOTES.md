@@ -1,3 +1,18 @@
+# VIAmbience v0.1.0 Beta 4 (`v0.1.0-beta.4`)
+
+Universal keyboard compatibility update adding **QMK/VIA profiles**, a **VIA JSON loader**, **RGBLight (Ch2)** fallback, and a zero-dependency **OpenRGB SDK client**.
+
+## What's New
+- **Tier 1 — Universal QMK/VIA profiles (`src/config.rs`, `src/hid.rs`, `src/panel.rs`):**
+  - Supports **standard QMK RGB Matrix** (`Ch3`, brightness `0..=255`, static `FX 1`), **Discrete Telink/Elecfox** (`Ch3`, `0..=9`, `FX 6`), and **QMK RGBLight** (`Ch2`, `0..=255`, `FX 1`).
+  - Auto-probes `Ch3` then `Ch2` on connect and automatically switches to `0..=255` scaling when readback brightness exceeds `9`.
+  - Added **Profile** preset toggle and **Load JSON** button (native Windows file dialog) so sideloaded VIA boards not listed on `usevia.app` (including Yunzii B75 Pro Max / V2 / AL-series, Keychron, NuPhy, Epomaker, MonsGeek, and Akko) configure cleanly in one click.
+- **Tier 2 — OpenRGB Direct Mode fallback (`src/openrgb.rs`):**
+  - Pure `std::net::TcpStream` client targeting `127.0.0.1:6742` (zero extra crates, zero idle RAM when OpenRGB is closed).
+  - Unlocks RAM-only ambient lighting for Razer, Corsair, Logitech, SteelSeries, ASUS, Redragon, SonixQMK, and OpenRGB-flashed keyboards (such as `yunzii-b75-pro-max-openrgb`) whenever OpenRGB's SDK Server is running.
+
+---
+
 # VIAmbience v0.1.0 Beta 3 (`v0.1.0-beta.3`)
 
 Hotfix release resolving the crash 3 seconds after launch.

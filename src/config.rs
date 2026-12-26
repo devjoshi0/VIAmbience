@@ -49,6 +49,206 @@ impl ProbeMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViaProfile {
+    /// VIA custom channel ID (`3` = QMK RGB Matrix, `2` = QMK RGBLight).
+    pub channel_id: u8,
+    /// Static solid-color effect ID (`1` = standard QMK Solid Color, `6` = Telink/Elecfox).
+    pub static_effect_id: u8,
+    /// Hardware max brightness value (`255` = standard QMK, `9` = discrete Telink/Elecfox).
+    pub max_brightness: u8,
+}
+
+impl ViaProfile {
+    pub fn telink_discrete() -> Self {
+        Self {
+            channel_id: 3,
+            static_effect_id: 6,
+            max_brightness: 9,
+        }
+    }
+
+    pub fn qmk_rgb_matrix() -> Self {
+        Self {
+            channel_id: 3,
+            static_effect_id: 1,
+            max_brightness: 255,
+        }
+    }
+
+    pub fn qmk_rgblight() -> Self {
+        Self {
+            channel_id: 2,
+            static_effect_id: 1,
+            max_brightness: 255,
+        }
+    }
+
+    pub fn sanitized(mut self) -> Self {
+        if self.channel_id == 0 {
+            self.channel_id = 3;
+        }
+        if self.max_brightness == 0 {
+            self.max_brightness = 255;
+        }
+        self
+    }
+
+    /// Map UI brightness (`0..=9`) proportionally onto hardware range (`0..=max_brightness`).
+    pub fn scale_brightness(&self, ui_level: u8) -> u8 {
+        let clamped = ui_level.min(MAX_BRIGHTNESS) as u32;
+        if clamped == 0 {
+            return 0;
+        }
+        let max_b = self.max_brightness.max(1) as u32;
+        ((clamped * max_b + (MAX_BRIGHTNESS as u32 / 2)) / MAX_BRIGHTNESS as u32)
+            .min(max_b) as u8
+    }
+
+    pub fn next_preset(&self) -> Self {
+        if *self == Self::qmk_rgb_matrix() {
+            Self::telink_discrete()
+        } else if *self == Self::telink_discrete() {
+            Self::qmk_rgblight()
+        } else {
+            Self::qmk_rgb_matrix()
+        }
+    }
+
+    pub fn short_label(&self) -> String {
+        if *self == Self::qmk_rgb_matrix() {
+            "QMK (0-255, FX 1)".to_string()
+        } else if *self == Self::telink_discrete() {
+            "Discrete (0-9, FX 6)".to_string()
+        } else if *self == Self::qmk_rgblight() {
+            "RGBLight (Ch2)".to_string()
+        } else {
+            format!(
+                "Ch{} 0-{} FX {}",
+                self.channel_id, self.max_brightness, self.static_effect_id
+            )
+        }
+    }
+}
+
+/// Extract a `ViaProfile` from a sideloaded VIA `.json` keyboard definition without pulling `serde_json`.
+/// Handles QMK RGB Matrix (channel 3), QMK RGBLight (channel 2), and Telink/Elecfox discrete JSONs.
+pub fn parse_via_json_profile(json: &str) -> Option<ViaProfile> {
+    let lower = json.to_ascii_lowercase();
+    let is_rgblight = lower.contains("id_qmk_rgblight_")
+        && !lower.contains("id_qmk_rgb_matrix_");
+    let is_rgb_matrix = lower.contains("id_qmk_rgb_matrix_")
+        || lower.contains("qmk_rgb_matrix")
+        || lower.contains("rgb_matrix");
+
+    if !is_rgblight && !is_rgb_matrix {
+        return None;
+    }
+
+    let channel_id = if is_rgblight { 2 } else { 3 };
+
+    // Detect brightness maximum near `*_brightness` -> `"options": [min, max]`.
+    let mut max_brightness: u8 = if lower.contains("id_qmk_rgb_matrix_brightness")
+        && lower.contains("[0, 9]")
+    {
+        9
+    } else {
+        255
+    };
+    if let Some(pos) = lower.find("_brightness") {
+        let window_end = (pos + 220).min(lower.len());
+        let window = &lower[pos..window_end];
+        if let Some(opt_pos) = window.find("\"options\"") {
+            let opt_slice = &window[opt_pos..];
+            if let (Some(lb), Some(rb)) = (opt_slice.find('['), opt_slice.find(']')) {
+                let inside = &opt_slice[lb + 1..rb];
+                if let Some(num_str) = inside.split(',').nth(1) {
+                    if let Ok(parsed) = num_str.trim().parse::<u16>() {
+                        max_brightness = parsed.clamp(1, 255) as u8;
+                    }
+                }
+            }
+        }
+    }
+
+    // Detect static/solid effect index from the `*_effect` dropdown options array.
+    let mut static_effect_id: u8 = if max_brightness <= 9 { 6 } else { 1 };
+    if let Some(pos) = lower.find("_effect\"") {
+        let window_end = (pos + 1600).min(lower.len());
+        let window = &lower[pos..window_end];
+        if let Some(opt_pos) = window.find("\"options\"") {
+            let opt_slice = &window[opt_pos..];
+            if let Some(lb) = opt_slice.find('[') {
+                // Walk top-level strings or `[name, value]` entries until matching closing `]`.
+                let mut idx: u8 = 0;
+                let mut depth = 0i32;
+                let bytes = opt_slice[lb..].as_bytes();
+                let mut i = 0usize;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'[' => depth += 1,
+                        b']' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        b'"' => {
+                            let s_start = i + 1;
+                            i += 1;
+                            while i < bytes.len() && bytes[i] != b'"' {
+                                if bytes[i] == b'\\' {
+                                    i += 1;
+                                }
+                                i += 1;
+                            }
+                            let label = &opt_slice[lb + s_start..(lb + i).min(opt_slice.len())];
+                            if label.contains("solid color")
+                                || label == "solid"
+                                || label == "static"
+                                || label.contains("static color")
+                            {
+                                // Check if an explicit numeric id follows (`["Solid Color", 1]`).
+                                let after = opt_slice[(lb + i + 1).min(opt_slice.len())..]
+                                    .trim_start();
+                                if let Some(rest) = after.strip_prefix(',') {
+                                    let num_token: String = rest
+                                        .trim_start()
+                                        .chars()
+                                        .take_while(|c| c.is_ascii_digit())
+                                        .collect();
+                                    if let Ok(explicit_id) = num_token.parse::<u8>() {
+                                        static_effect_id = explicit_id;
+                                    } else {
+                                        static_effect_id = idx;
+                                    }
+                                } else {
+                                    static_effect_id = idx;
+                                }
+                                break;
+                            }
+                            if depth == 1 || depth == 2 {
+                                idx = idx.saturating_add(1);
+                            }
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    Some(
+        ViaProfile {
+            channel_id,
+            static_effect_id,
+            max_brightness,
+        }
+        .sanitized(),
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeRecord {
     #[serde(default)]
@@ -57,6 +257,8 @@ pub struct ProbeRecord {
     pub verified_at: String,
     #[serde(default)]
     pub firmware_note: String,
+    #[serde(default)]
+    pub profile: Option<ViaProfile>,
 }
 
 impl Default for ProbeRecord {
@@ -65,6 +267,7 @@ impl Default for ProbeRecord {
             mode: ProbeMode::Unverified,
             verified_at: String::new(),
             firmware_note: String::new(),
+            profile: None,
         }
     }
 }
@@ -296,7 +499,41 @@ impl Config {
     }
 
     pub fn set_probe_record(&mut self, vid: u16, pid: u16, record: ProbeRecord) {
-        self.probe.insert(vid_pid_key(vid, pid), record);
+        let key = vid_pid_key(vid, pid);
+        let existing_profile = self.probe.get(&key).and_then(|r| r.profile);
+        let mut next = record;
+        if next.profile.is_none() {
+            next.profile = existing_profile;
+        }
+        self.probe.insert(key, next);
+    }
+
+    pub fn via_profile_for(&self, vid: u16, pid: u16) -> ViaProfile {
+        if let Some(p) = self
+            .probe
+            .get(&vid_pid_key(vid, pid))
+            .and_then(|r| r.profile)
+        {
+            return p.sanitized();
+        }
+        if vid == 0x320F {
+            ViaProfile::telink_discrete()
+        } else {
+            ViaProfile::qmk_rgb_matrix()
+        }
+    }
+
+    pub fn has_explicit_profile(&self, vid: u16, pid: u16) -> bool {
+        self.probe
+            .get(&vid_pid_key(vid, pid))
+            .and_then(|r| r.profile)
+            .is_some()
+    }
+
+    pub fn set_via_profile(&mut self, vid: u16, pid: u16, profile: ViaProfile) {
+        let key = vid_pid_key(vid, pid);
+        let entry = self.probe.entry(key).or_default();
+        entry.profile = Some(profile.sanitized());
     }
 }
 
@@ -355,6 +592,7 @@ mode = "ram_only"
                 mode: ProbeMode::RamOnly,
                 verified_at: "2026-12-25T20:00:00Z".to_string(),
                 firmware_note: "usb test".to_string(),
+                profile: None,
             },
         );
         cfg.save_to(&path).unwrap();
@@ -366,6 +604,67 @@ mode = "ram_only"
         assert_eq!(loaded.probe_mode(0x3434, 0x0100), ProbeMode::RamOnly);
         assert_eq!(loaded.probe_mode(0x320F, 0x5088), ProbeMode::Unverified);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn via_profile_scales_brightness_for_discrete_and_qmk() {
+        let telink = ViaProfile::telink_discrete();
+        assert_eq!(telink.scale_brightness(0), 0);
+        assert_eq!(telink.scale_brightness(5), 5);
+        assert_eq!(telink.scale_brightness(9), 9);
+
+        let qmk = ViaProfile::qmk_rgb_matrix();
+        assert_eq!(qmk.scale_brightness(0), 0);
+        assert_eq!(qmk.scale_brightness(9), 255);
+        assert!(qmk.scale_brightness(5) >= 140 && qmk.scale_brightness(5) <= 145);
+    }
+
+    #[test]
+    fn parse_via_json_detects_qmk_telink_and_rgblight() {
+        let qmk_json = r#"{
+            "menus": [{ "content": [
+                { "content": ["id_qmk_rgb_matrix_brightness", 3, 1], "options": [0, 255] },
+                { "content": ["id_qmk_rgb_matrix_effect", 3, 2], "options": ["None", "Solid Color", "Breathing"] }
+            ]}]
+        }"#;
+        assert_eq!(
+            parse_via_json_profile(qmk_json),
+            Some(ViaProfile {
+                channel_id: 3,
+                static_effect_id: 1,
+                max_brightness: 255
+            })
+        );
+
+        let telink_json = r#"{
+            "menus": [{ "content": [
+                { "content": ["id_qmk_rgb_matrix_brightness", 3, 1], "options": [0, 9] },
+                { "content": ["id_qmk_rgb_matrix_effect", 3, 2], "options": [["Off", 0], ["Wave", 1], ["Static", 6]] }
+            ]}]
+        }"#;
+        assert_eq!(
+            parse_via_json_profile(telink_json),
+            Some(ViaProfile {
+                channel_id: 3,
+                static_effect_id: 6,
+                max_brightness: 9
+            })
+        );
+
+        let rgblight_json = r#"{
+            "menus": [{ "content": [
+                { "content": ["id_qmk_rgblight_brightness", 2, 1], "options": [0, 255] },
+                { "content": ["id_qmk_rgblight_effect", 2, 2], "options": ["Off", "Solid Color"] }
+            ]}]
+        }"#;
+        assert_eq!(
+            parse_via_json_profile(rgblight_json),
+            Some(ViaProfile {
+                channel_id: 2,
+                static_effect_id: 1,
+                max_brightness: 255
+            })
+        );
     }
 
     #[test]

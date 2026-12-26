@@ -1,9 +1,11 @@
 pub mod capture;
 pub mod color;
 pub mod config;
+pub mod file_dialog;
 pub mod hid;
 pub mod log_util;
 pub mod mutex;
+pub mod openrgb;
 pub mod panel;
 pub mod startup;
 pub mod tray;

@@ -16,13 +16,17 @@ use viambience::color::{
     CINEMA_DEADBAND_SAT, DEADBAND_HUE, DEADBAND_SAT, FLASH_SAFE_DEADBAND_HUE,
     FLASH_SAFE_DEADBAND_SAT,
 };
-use viambience::config::{AmbienceMode, CaptureBackend, Config, ProbeMode, ProbeRecord};
+use viambience::config::{
+    parse_via_json_profile, AmbienceMode, CaptureBackend, Config, ProbeMode, ProbeRecord,
+};
+use viambience::file_dialog::pick_via_json_file;
 use viambience::hid::{
     available_via_devices, select_preferred_device, HidCandidate, KeyboardSink, Transport,
     ViaHidSink,
 };
 use viambience::log_util::log_line;
 use viambience::mutex::SingleInstanceGuard;
+use viambience::openrgb::OpenRgbSink;
 use viambience::panel::{CompactPanel, PanelAction, PanelSnapshot};
 use viambience::startup::{is_run_on_startup_enabled, set_run_on_startup};
 use viambience::tray::{
@@ -68,6 +72,8 @@ enum WorkerCommand {
     TestConnection,
     TestColorTeal,
     SaveVerdict(ProbeMode),
+    CycleProfile,
+    LoadViaJson(std::path::PathBuf),
     ClearVerdictHold,
     RescanDevices,
 }
@@ -89,6 +95,7 @@ enum UiUpdate {
         connected: bool,
         device_name: String,
         transport_label: String,
+        profile_label: String,
         probe_mode: ProbeMode,
         flash_safe_active: bool,
         flash_min_interval_s: u64,
@@ -197,11 +204,12 @@ fn worker_loop(
                            connected: bool,
                            device_name: String,
                            label: String,
+                           profile_label: String,
                            mode: ProbeMode,
                            flash_safe_active: bool,
                            flash_min_interval_s: u64| {
         let key = format!(
-            "{text}|{kind:?}|{connected}|{device_name}|{label}|{mode:?}|{flash_safe_active}|{flash_min_interval_s}"
+            "{text}|{kind:?}|{connected}|{device_name}|{label}|{profile_label}|{mode:?}|{flash_safe_active}|{flash_min_interval_s}"
         );
         if key != last_status_key {
             last_status_key = key;
@@ -211,6 +219,7 @@ fn worker_loop(
                 connected,
                 device_name,
                 transport_label: label,
+                profile_label,
                 probe_mode: mode,
                 flash_safe_active,
                 flash_min_interval_s,
@@ -229,6 +238,7 @@ fn worker_loop(
                 false,
                 "VIA Keyboard".into(),
                 "None".into(),
+                "QMK (0-255, FX 1)".into(),
                 ProbeMode::Unverified,
                 false,
                 10,
@@ -239,10 +249,12 @@ fn worker_loop(
 
     let mut sink: Option<Box<dyn KeyboardSink>> = None;
     let mut active_device: Option<HidCandidate> = None;
+    let mut active_openrgb_name: Option<String> = None;
     let mut active_flash_safe = false;
     let mut last_seen_device: Option<HidCandidate> = None;
     let mut last_auto_tested_key: Option<(u16, u16, Transport)> = None;
     let mut verdict_hold = false;
+    let mut last_openrgb_try: Option<Instant> = None;
 
     let mut gdi_capturer: Option<GdiCapturer> = None;
     #[cfg(feature = "dxgi-capture")]
@@ -286,14 +298,38 @@ fn worker_loop(
             match cmd {
                 WorkerCommand::TestConnection => {
                     verdict_hold = false;
-                    // Drop active sink first so Windows HID never splits 0x08 replies across handles.
                     sink = None;
                     active_device = None;
+                    active_openrgb_name = None;
                     let Some((dev, mode)) = selected else {
-                        log_line("test", "TestConnection: no VIA Raw HID interface found");
+                        if let Ok(Some(orgb)) = OpenRgbSink::try_connect_default() {
+                            let name = orgb.device_name().to_string();
+                            let msg = format!("OK (OpenRGB Direct: {name}) - RAM-only mode ready.");
+                            log_line("test", &format!("TestConnection: {msg}"));
+                            send_status(
+                                format!("Connected: {name} (OpenRGB)"),
+                                TrayIconKind::Connected,
+                                true,
+                                name,
+                                "OpenRGB".into(),
+                                "Direct (RAM)".into(),
+                                ProbeMode::RamOnly,
+                                false,
+                                live_cfg.flash_min_interval_s,
+                            );
+                            let _ = ui_tx.send(UiUpdate::TestResult {
+                                message: msg,
+                                ok: Some(true),
+                                awaiting_verdict: false,
+                            });
+                            last_retry_at = None;
+                            wake(hwnd_raw, WM_WORKER_EVENT);
+                            continue;
+                        }
+                        log_line("test", "TestConnection: no VIA Raw HID or OpenRGB device found");
                         let _ = ui_tx.send(UiUpdate::TestResult {
                             message:
-                                "No VIA keyboard (0xFF60:0x61) found. Check USB, 2.4G dongle, or Bluetooth."
+                                "No VIA (0xFF60:0x61) or OpenRGB server found. Check USB, 2.4G, BT, or OpenRGB."
                                     .into(),
                             ok: Some(false),
                             awaiting_verdict: false,
@@ -302,13 +338,23 @@ fn worker_loop(
                         continue;
                     };
                     last_seen_device = Some(dev.clone());
-                    match ViaHidSink::open_candidate(&api, &dev).and_then(|s| s.read_device_state())
+                    let initial_profile = live_cfg.via_profile_for(dev.vid, dev.pid);
+                    match ViaHidSink::open_with_profile(&api, &dev, initial_profile)
+                        .and_then(|mut s| s.read_device_state_auto())
                     {
-                        Ok(rb) => {
+                        Ok((rb, detected)) => {
+                            if !live_cfg.has_explicit_profile(dev.vid, dev.pid)
+                                && detected != initial_profile
+                            {
+                                let mut guard = shared.0.lock().unwrap();
+                                guard.config.set_via_profile(dev.vid, dev.pid, detected);
+                                let _ = guard.config.save();
+                            }
                             let msg = format!(
-                                "OK ({} {}) - Bright {}  FX {}  H {}  S {}",
+                                "OK ({} {} Ch{}) - Bright {} FX {} H {} S {}",
                                 rb.name,
                                 rb.transport.label(),
+                                rb.channel_id,
                                 rb.brightness,
                                 rb.effect,
                                 rb.hue,
@@ -325,6 +371,7 @@ fn worker_loop(
                                 true,
                                 rb.name,
                                 rb.transport.label().into(),
+                                detected.short_label(),
                                 mode,
                                 live_cfg.allow_flash_safe_mode && mode == ProbeMode::FlashWrite,
                                 live_cfg.flash_min_interval_s,
@@ -362,20 +409,22 @@ fn worker_loop(
                         wake(hwnd_raw, WM_WORKER_EVENT);
                         continue;
                     };
-                    // Hold streaming while awaiting the user's power-cycle verdict so teal stays visible.
                     sink = None;
                     active_device = None;
+                    active_openrgb_name = None;
                     verdict_hold = true;
                     last_seen_device = Some(dev.clone());
-                    match ViaHidSink::open_candidate(&api, &dev).and_then(|mut s| {
+                    let profile = live_cfg.via_profile_for(dev.vid, dev.pid);
+                    match ViaHidSink::open_with_profile(&api, &dev, profile).and_then(|mut s| {
                         s.set_static_mode()?;
+                        s.set_brightness(active_brightness.max(5))?;
                         s.set_color(128, 255)
                     }) {
                         Ok(()) => {
                             let _ = ui_tx.send(UiUpdate::PreviewHs {
                                 hue: 128,
                                 sat: 255,
-                                live_brightness: active_brightness,
+                                live_brightness: active_brightness.max(5),
                             });
                             let _ = ui_tx.send(UiUpdate::TestResult {
                                 message: format!(
@@ -390,6 +439,120 @@ fn worker_loop(
                             verdict_hold = false;
                             let _ = ui_tx.send(UiUpdate::TestResult {
                                 message: format!("Color test failed: {e}"),
+                                ok: Some(false),
+                                awaiting_verdict: false,
+                            });
+                        }
+                    }
+                    wake(hwnd_raw, WM_WORKER_EVENT);
+                }
+                WorkerCommand::CycleProfile => {
+                    let target = selected
+                        .map(|(d, _)| d)
+                        .or_else(|| last_seen_device.clone());
+                    let Some(dev) = target else {
+                        let _ = ui_tx.send(UiUpdate::TestResult {
+                            message: "Connect a VIA keyboard first to switch its profile.".into(),
+                            ok: Some(false),
+                            awaiting_verdict: false,
+                        });
+                        wake(hwnd_raw, WM_WORKER_EVENT);
+                        continue;
+                    };
+                    let next = live_cfg.via_profile_for(dev.vid, dev.pid).next_preset();
+                    {
+                        let mut guard = shared.0.lock().unwrap();
+                        guard.config.set_via_profile(dev.vid, dev.pid, next);
+                        let _ = guard.config.save();
+                    }
+                    sink = None;
+                    active_device = None;
+                    last_retry_at = None;
+                    let _ = ui_tx.send(UiUpdate::TestResult {
+                        message: format!(
+                            "Profile set for {}: {}",
+                            dev.display_name(),
+                            next.short_label()
+                        ),
+                        ok: Some(true),
+                        awaiting_verdict: false,
+                    });
+                    send_status(
+                        format!("{} ({})", dev.display_name(), dev.transport.label()),
+                        if live_cfg.probe_mode(dev.vid, dev.pid) == ProbeMode::RamOnly {
+                            TrayIconKind::Connected
+                        } else {
+                            TrayIconKind::Blocked
+                        },
+                        true,
+                        dev.display_name(),
+                        dev.transport.label().into(),
+                        next.short_label(),
+                        live_cfg.probe_mode(dev.vid, dev.pid),
+                        active_flash_safe,
+                        live_cfg.flash_min_interval_s,
+                    );
+                    wake(hwnd_raw, WM_WORKER_EVENT);
+                }
+                WorkerCommand::LoadViaJson(path) => {
+                    let target = selected
+                        .map(|(d, _)| d)
+                        .or_else(|| last_seen_device.clone());
+                    let Some(dev) = target else {
+                        let _ = ui_tx.send(UiUpdate::TestResult {
+                            message: "Connect a VIA keyboard first before loading its JSON.".into(),
+                            ok: Some(false),
+                            awaiting_verdict: false,
+                        });
+                        wake(hwnd_raw, WM_WORKER_EVENT);
+                        continue;
+                    };
+                    match std::fs::read_to_string(&path)
+                        .map_err(|e| format!("Failed to read JSON: {e}"))
+                        .and_then(|raw| {
+                            parse_via_json_profile(&raw).ok_or_else(|| {
+                                "No RGB Matrix or RGBLight settings found in that JSON.".to_string()
+                            })
+                        }) {
+                        Ok(prof) => {
+                            {
+                                let mut guard = shared.0.lock().unwrap();
+                                guard.config.set_via_profile(dev.vid, dev.pid, prof);
+                                let _ = guard.config.save();
+                            }
+                            sink = None;
+                            active_device = None;
+                            last_retry_at = None;
+                            let msg = format!(
+                                "Loaded JSON for {}: {}",
+                                dev.display_name(),
+                                prof.short_label()
+                            );
+                            log_line("profile", &msg);
+                            send_status(
+                                format!("{} ({})", dev.display_name(), dev.transport.label()),
+                                if live_cfg.probe_mode(dev.vid, dev.pid) == ProbeMode::RamOnly {
+                                    TrayIconKind::Connected
+                                } else {
+                                    TrayIconKind::Blocked
+                                },
+                                true,
+                                dev.display_name(),
+                                dev.transport.label().into(),
+                                prof.short_label(),
+                                live_cfg.probe_mode(dev.vid, dev.pid),
+                                active_flash_safe,
+                                live_cfg.flash_min_interval_s,
+                            );
+                            let _ = ui_tx.send(UiUpdate::TestResult {
+                                message: msg,
+                                ok: Some(true),
+                                awaiting_verdict: false,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = ui_tx.send(UiUpdate::TestResult {
+                                message: e,
                                 ok: Some(false),
                                 awaiting_verdict: false,
                             });
@@ -423,6 +586,7 @@ fn worker_loop(
                                 mode,
                                 verified_at: format!("unix:{ts}"),
                                 firmware_note: "ui-probe".into(),
+                                profile: None,
                             },
                         );
                         let _ = guard.config.save();
@@ -487,6 +651,10 @@ fn worker_loop(
                 let fs_active =
                     guard.config.allow_flash_safe_mode && probe_mode == ProbeMode::FlashWrite;
                 let fs_interval = guard.config.flash_min_interval_s;
+                let p_label = last_seen_device
+                    .as_ref()
+                    .map(|d| guard.config.via_profile_for(d.vid, d.pid).short_label())
+                    .unwrap_or_else(|| "QMK (0-255, FX 1)".into());
                 drop(guard);
                 send_status(
                     status_str.into(),
@@ -494,6 +662,7 @@ fn worker_loop(
                     last_seen_device.is_some(),
                     d_name,
                     t_label,
+                    p_label,
                     probe_mode,
                     fs_active,
                     fs_interval,
@@ -552,42 +721,82 @@ fn worker_loop(
 
             match select_preferred_device(&avail, &cfg) {
                 None => {
-                    sink = None;
-                    active_device = None;
-                    active_flash_safe = false;
-                    last_seen_device = None;
-                    last_auto_tested_key = None;
-                    send_status(
-                        "Disconnected".into(),
-                        TrayIconKind::Disconnected,
-                        false,
-                        "VIA Keyboard".into(),
-                        "None".into(),
-                        ProbeMode::Unverified,
-                        false,
-                        cfg.flash_min_interval_s,
-                    );
-                    let _ = ui_tx.send(UiUpdate::TestResult {
-                        message: "Plug in USB, connect a 2.4G dongle, or pair Bluetooth. (Some keyboards disable VIA on Bluetooth.)".into(),
-                        ok: None,
-                        awaiting_verdict: false,
-                    });
-                    wake(hwnd_raw, WM_WORKER_EVENT);
-                    backoff = next_backoff(backoff);
+                    // Fallback Tier 2: check if a local OpenRGB SDK server (`127.0.0.1:6742`)
+                    // is running with a Direct-mode keyboard (RAM-only, zero flash writes).
+                    let can_try_orgb = active_openrgb_name.is_some()
+                        || last_openrgb_try
+                            .map(|t| t.elapsed() >= Duration::from_secs(15))
+                            .unwrap_or(true);
+                    if sink.is_none() && can_try_orgb {
+                        last_openrgb_try = Some(Instant::now());
+                        if let Ok(Some(mut orgb)) = OpenRgbSink::try_connect_default() {
+                            smoother.clear_last_sent();
+                            let cur = smoother.current_hs();
+                            if orgb.sync_on_connect(cfg.brightness, cur.hue, cur.sat).is_ok() {
+                                let name = orgb.device_name().to_string();
+                                log_line("openrgb", &format!("connected Direct mode: {name}"));
+                                active_brightness = cfg.brightness;
+                                active_device = None;
+                                active_flash_safe = false;
+                                active_openrgb_name = Some(name.clone());
+                                sink = Some(Box::new(orgb));
+                                backoff = Duration::from_secs(1);
+                                send_status(
+                                    format!("Connected: {name} (OpenRGB)"),
+                                    TrayIconKind::Connected,
+                                    true,
+                                    name,
+                                    "OpenRGB".into(),
+                                    "Direct (RAM)".into(),
+                                    ProbeMode::RamOnly,
+                                    false,
+                                    cfg.flash_min_interval_s,
+                                );
+                            }
+                        }
+                    }
+
+                    if active_openrgb_name.is_none() {
+                        sink = None;
+                        active_device = None;
+                        active_flash_safe = false;
+                        last_seen_device = None;
+                        last_auto_tested_key = None;
+                        send_status(
+                            "Disconnected".into(),
+                            TrayIconKind::Disconnected,
+                            false,
+                            "VIA Keyboard".into(),
+                            "None".into(),
+                            "QMK (0-255, FX 1)".into(),
+                            ProbeMode::Unverified,
+                            false,
+                            cfg.flash_min_interval_s,
+                        );
+                        let _ = ui_tx.send(UiUpdate::TestResult {
+                            message: "Plug in USB, 2.4G dongle, pair BT, or enable OpenRGB Server (port 6742).".into(),
+                            ok: None,
+                            awaiting_verdict: false,
+                        });
+                        wake(hwnd_raw, WM_WORKER_EVENT);
+                        backoff = next_backoff(backoff);
+                    }
                 }
                 Some((chosen, mode))
                     if mode == ProbeMode::RamOnly
                         || (mode == ProbeMode::FlashWrite && cfg.allow_flash_safe_mode) =>
                 {
+                    active_openrgb_name = None;
                     let is_flash_safe = mode == ProbeMode::FlashWrite;
+                    let initial_profile = cfg.via_profile_for(chosen.vid, chosen.pid);
                     last_seen_device = Some(chosen.clone());
                     let same_device = active_device
                         .as_ref()
                         .map(|d| d.vid == chosen.vid && d.pid == chosen.pid && d.path == chosen.path)
                         .unwrap_or(false);
                     if !same_device || sink.is_none() || active_flash_safe != is_flash_safe {
-                        match ViaHidSink::open_candidate(&api, &chosen) {
-                            Ok(new_sink) => match new_sink.read_device_state() {
+                        match ViaHidSink::open_with_profile(&api, &chosen, initial_profile) {
+                            Ok(mut new_sink) => match new_sink.read_device_state_auto() {
                                 Err(e) => {
                                     log_line(
                                         "hid",
@@ -605,14 +814,21 @@ fn worker_loop(
                                         false,
                                         chosen.display_name(),
                                         chosen.transport.label().into(),
+                                        initial_profile.short_label(),
                                         mode,
                                         false,
                                         cfg.flash_min_interval_s,
                                     );
                                     backoff = next_backoff(backoff);
                                 }
-                                Ok(rb) => {
-                                    let mut new_sink = new_sink;
+                                Ok((rb, detected)) => {
+                                    if !cfg.has_explicit_profile(chosen.vid, chosen.pid)
+                                        && detected != initial_profile
+                                    {
+                                        let mut guard = shared.0.lock().unwrap();
+                                        guard.config.set_via_profile(chosen.vid, chosen.pid, detected);
+                                        let _ = guard.config.save();
+                                    }
                                     smoother.clear_last_sent();
                                     let cur = smoother.current_hs();
                                     if let Err(e) =
@@ -628,6 +844,7 @@ fn worker_loop(
                                             false,
                                             "VIA Keyboard".into(),
                                             "None".into(),
+                                            "QMK (0-255, FX 1)".into(),
                                             ProbeMode::Unverified,
                                             false,
                                             cfg.flash_min_interval_s,
@@ -637,14 +854,16 @@ fn worker_loop(
                                         log_line(
                                             "hid",
                                             &format!(
-                                                "verified {} {:04x}:{:04x} (prev bri={} fx={} H={} S={}), mode={}",
+                                                "verified {} {:04x}:{:04x} Ch{} (prev bri={} fx={} H={} S={}), profile={}, mode={}",
                                                 chosen.short_label(),
                                                 chosen.vid,
                                                 chosen.pid,
+                                                rb.channel_id,
                                                 rb.brightness,
                                                 rb.effect,
                                                 rb.hue,
                                                 rb.sat,
+                                                detected.short_label(),
                                                 if is_flash_safe {
                                                     "flash_safe"
                                                 } else {
@@ -677,6 +896,9 @@ fn worker_loop(
                                                     "Connected: {} (2 Hz)",
                                                     chosen.short_label()
                                                 ),
+                                                Transport::OpenRgb => {
+                                                    format!("Connected: {}", chosen.short_label())
+                                                }
                                             }
                                         };
                                         send_status(
@@ -685,6 +907,7 @@ fn worker_loop(
                                             true,
                                             chosen.display_name(),
                                             chosen.transport.label().into(),
+                                            detected.short_label(),
                                             mode,
                                             is_flash_safe,
                                             cfg.flash_min_interval_s,
@@ -703,6 +926,7 @@ fn worker_loop(
                                     false,
                                     "VIA Keyboard".into(),
                                     "None".into(),
+                                    "QMK (0-255, FX 1)".into(),
                                     ProbeMode::Unverified,
                                     false,
                                     cfg.flash_min_interval_s,
@@ -713,10 +937,9 @@ fn worker_loop(
                     }
                 }
                 Some((chosen, mode)) => {
-                    // Safety gate: block ALL 0x07 HID writes unless ram_only or flash-safe opted in.
-                    // Automatically run a read-only 0x08 self-test once per detected keyboard/transport
-                    // so first-time setup requires zero guesswork.
+                    active_openrgb_name = None;
                     let key = (chosen.vid, chosen.pid, chosen.transport);
+                    let initial_profile = cfg.via_profile_for(chosen.vid, chosen.pid);
                     last_seen_device = Some(chosen.clone());
                     sink = None;
                     active_device = None;
@@ -731,20 +954,29 @@ fn worker_loop(
                         true,
                         chosen.display_name(),
                         chosen.transport.label().into(),
+                        initial_profile.short_label(),
                         mode,
                         false,
                         cfg.flash_min_interval_s,
                     );
                     if last_auto_tested_key != Some(key) {
                         last_auto_tested_key = Some(key);
-                        match ViaHidSink::open_candidate(&api, &chosen)
-                            .and_then(|s| s.read_device_state())
+                        match ViaHidSink::open_with_profile(&api, &chosen, initial_profile)
+                            .and_then(|mut s| s.read_device_state_auto())
                         {
-                            Ok(rb) => {
+                            Ok((rb, detected)) => {
+                                if !cfg.has_explicit_profile(chosen.vid, chosen.pid)
+                                    && detected != initial_profile
+                                {
+                                    let mut guard = shared.0.lock().unwrap();
+                                    guard.config.set_via_profile(chosen.vid, chosen.pid, detected);
+                                    let _ = guard.config.save();
+                                }
                                 let msg = format!(
-                                    "Step 1 OK ({} {}) - Bright {} FX {} H {} S {}. Click Test Color (Teal) to finish.",
+                                    "Step 1 OK ({} {} Ch{}) - Bright {} FX {} H {} S {}. Click Test Color (Teal).",
                                     rb.name,
                                     rb.transport.label(),
+                                    rb.channel_id,
                                     rb.brightness,
                                     rb.effect,
                                     rb.hue,
@@ -781,9 +1013,8 @@ fn worker_loop(
             }
         }
 
-        // Skip screen capture completely while no keyboard is actively unlocked for streaming
-        // (cuts idle CPU to near 0% when disconnected or waiting on first-run setup).
-        let is_streaming = sink.is_some() && active_device.is_some();
+        // Skip screen capture completely while no keyboard is actively unlocked for streaming.
+        let is_streaming = sink.is_some() && (active_device.is_some() || active_openrgb_name.is_some());
         if !is_streaming {
             gdi_capturer = None;
             #[cfg(feature = "dxgi-capture")]
@@ -794,14 +1025,13 @@ fn worker_loop(
             continue;
         }
 
-        // Pace capture FPS to what the active transport can actually send.
         let is_cinema = cfg.ambience_mode == AmbienceMode::Cinema;
-        let active_transport = active_device
+        let active_transport = sink
             .as_ref()
-            .map(|d| d.transport)
+            .map(|s| s.transport())
             .unwrap_or(Transport::Usb);
         let eff_fps = match active_transport {
-            Transport::Usb => cfg.capture_fps,
+            Transport::Usb | Transport::OpenRgb => cfg.capture_fps,
             Transport::Wireless24g => cfg.capture_fps.min(if is_cinema { 6 } else { 3 }),
             Transport::Bluetooth => cfg.capture_fps.min(if is_cinema { 3 } else { 2 }),
         }
@@ -823,7 +1053,7 @@ fn worker_loop(
                             send_status(
                                 "No monitor available".into(),
                                 TrayIconKind::Disconnected,
-                                last_seen_device.is_some(),
+                                last_seen_device.is_some() || active_openrgb_name.is_some(),
                                 last_seen_device
                                     .as_ref()
                                     .map(|d| d.display_name())
@@ -832,6 +1062,7 @@ fn worker_loop(
                                     .as_ref()
                                     .map(|d| d.transport.label().into())
                                     .unwrap_or_else(|| "None".into()),
+                                "QMK (0-255, FX 1)".into(),
                                 last_seen_device
                                     .as_ref()
                                     .map(|d| cfg.probe_mode(d.vid, d.pid))
@@ -959,9 +1190,7 @@ fn worker_loop(
                 wake(hwnd_raw, WM_WORKER_EVENT);
             }
 
-            if let (Some(_), Some(transport)) =
-                (sink.as_ref(), active_device.as_ref().map(|d| d.transport))
-            {
+            if let Some(transport) = sink.as_ref().map(|s| s.transport()) {
                 let bri_interval = if active_flash_safe {
                     Duration::from_secs(cfg.flash_min_interval_s)
                 } else {
@@ -983,6 +1212,7 @@ fn worker_loop(
                                 log_line("hid", &format!("set_brightness failed: {e}"));
                                 sink = None;
                                 active_device = None;
+                                active_openrgb_name = None;
                             }
                         }
                     }
@@ -1007,6 +1237,7 @@ fn worker_loop(
                                     log_line("hid", &format!("set_color failed: {e}"));
                                     sink = None;
                                     active_device = None;
+                                    active_openrgb_name = None;
                                 } else {
                                     pending_color = None;
                                     last_send_at = Some(Instant::now());
@@ -1433,6 +1664,16 @@ fn main() {
                                 panel.update(snap.borrow().clone());
                             }
                         }
+                        PanelAction::CycleProfile => {
+                            let _ = cmd_tx.send(WorkerCommand::CycleProfile);
+                            shared.1.notify_all();
+                        }
+                        PanelAction::LoadViaJson => {
+                            if let Some(path) = pick_via_json_file() {
+                                let _ = cmd_tx.send(WorkerCommand::LoadViaJson(path));
+                                shared.1.notify_all();
+                            }
+                        }
                         PanelAction::SetBrightness(level) => {
                             let clamped = level.min(9);
                             {
@@ -1472,6 +1713,7 @@ fn main() {
                             connected,
                             device_name,
                             transport_label,
+                            profile_label,
                             probe_mode,
                             flash_safe_active,
                             flash_min_interval_s,
@@ -1482,6 +1724,7 @@ fn main() {
                             s.connected = connected;
                             s.device_name = device_name;
                             s.transport_label = transport_label;
+                            s.profile_label = profile_label;
                             s.probe_mode = probe_mode;
                             s.flash_safe_active = flash_safe_active;
                             s.flash_min_interval_s = flash_min_interval_s;
