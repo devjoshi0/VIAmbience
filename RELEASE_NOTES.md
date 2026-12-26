@@ -1,3 +1,18 @@
+# VIAmbience v0.1.0 Beta 5 (`v0.1.0-beta.5`)
+
+Native **ROYUAN** keyboard support — unlocks **YUNZII B75 PRO (`3151:4015`)** and other non-VIA `0x3151` boards directly inside VIAmbience without OpenRGB or extra software.
+
+## What's New
+- **Built-in `RoyuanHidSink` (`src/royuan.rs`):**
+  - Auto-detects ROYUAN vendor command interfaces (`0xFFFF:0x0002` on `0x3151`, `0x38A9`, `0x39AB`), covering **YUNZII B75 PRO**, `AL75PRO`, `L75`, `RT68`/`RT75`, Attack Shark (`K86`, `X85PRO`, `X86`), Akko, MonsGeek, Ajazz, Epomaker, and Gamakay.
+  - Uses verified 64-byte HID Feature Reports (report ID `0x00`): `0x8F` (Identify), `0x87` (`GET_LEDPARAM`), and `0x07` (`SET_LEDPARAM` with Bit8 checksum at byte 8, `mode = 1` static color, pure-white `0xFAFAFA` clamp, and `0..=4` brightness scaling).
+  - Enforces `80 ms` minimum command spacing, a calm `3 s` minimum update interval (wider `H 14 / S 28` deadband), and clear `error 31` unplug/replug recovery messaging so `yc500` USB control endpoints stay stable.
+  - Never sends flash-heavy per-key `USERPIC` pages; keeps the exact same power-cycle RAM-vs-flash safety gate (`Test Connection` -> `Test Color (Teal)` -> `Reverted (Safe)` / `Persisted (Flash)`).
+  - **Note on `yc500` boards (like YUNZII B75 PRO):** stock firmware briefly restarts the LED renderer on each `SET_LEDPARAM` (`0x07`) update, so using Flash-Safe scene-cut mode (`10 s` cooldown) is recommended for calm transitions and flash protection.
+- Added `--probe-royuan` read-only CLI check to `viambience-probe.exe`.
+
+---
+
 # VIAmbience v0.1.0 Beta 4 (`v0.1.0-beta.4`)
 
 Universal keyboard compatibility update adding **QMK/VIA profiles**, a **VIA JSON loader**, **RGBLight (Ch2)** fallback, and a zero-dependency **OpenRGB SDK client**.

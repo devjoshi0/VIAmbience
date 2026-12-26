@@ -27,6 +27,10 @@ use viambience::hid::{
 use viambience::log_util::log_line;
 use viambience::mutex::SingleInstanceGuard;
 use viambience::openrgb::OpenRgbSink;
+use viambience::royuan::{
+    available_royuan_devices, RoyuanCandidate, RoyuanHidSink, ROYUAN_DEADBAND_HUE,
+    ROYUAN_DEADBAND_SAT, ROYUAN_MIN_STREAM_INTERVAL,
+};
 use viambience::panel::{CompactPanel, PanelAction, PanelSnapshot};
 use viambience::startup::{is_run_on_startup_enabled, set_run_on_startup};
 use viambience::tray::{
@@ -249,9 +253,11 @@ fn worker_loop(
 
     let mut sink: Option<Box<dyn KeyboardSink>> = None;
     let mut active_device: Option<HidCandidate> = None;
+    let mut active_royuan: Option<RoyuanCandidate> = None;
     let mut active_openrgb_name: Option<String> = None;
     let mut active_flash_safe = false;
     let mut last_seen_device: Option<HidCandidate> = None;
+    let mut last_seen_royuan: Option<RoyuanCandidate> = None;
     let mut last_auto_tested_key: Option<(u16, u16, Transport)> = None;
     let mut verdict_hold = false;
     let mut last_openrgb_try: Option<Instant> = None;
@@ -300,8 +306,75 @@ fn worker_loop(
                     verdict_hold = false;
                     sink = None;
                     active_device = None;
+                    active_royuan = None;
                     active_openrgb_name = None;
                     let Some((dev, mode)) = selected else {
+                        if let Some(roy) = available_royuan_devices(&api).into_iter().next() {
+                            let rmode = live_cfg.probe_mode(roy.vid, roy.pid);
+                            last_seen_royuan = Some(roy.clone());
+                            match RoyuanHidSink::open_candidate(&api, &roy)
+                                .and_then(|mut s| s.read_device_state())
+                            {
+                                Ok(rb) => {
+                                    let (h, s) = rb.hs_255();
+                                    let msg = format!(
+                                        "OK ({} ID {}) - Mode {} Bri {} Flag {} RGB({},{},{})",
+                                        roy.short_label(),
+                                        rb.device_id,
+                                        rb.mode,
+                                        rb.brightness,
+                                        rb.flags,
+                                        rb.r,
+                                        rb.g,
+                                        rb.b
+                                    );
+                                    log_line("test", &format!("TestConnection ROYUAN: {msg}"));
+                                    send_status(
+                                        format!("{} (ROYUAN)", roy.short_label()),
+                                        if rmode == ProbeMode::RamOnly {
+                                            TrayIconKind::Connected
+                                        } else {
+                                            TrayIconKind::Blocked
+                                        },
+                                        true,
+                                        roy.display_name(),
+                                        roy.transport.label().into(),
+                                        "ROYUAN (0-4, FX 1)".into(),
+                                        rmode,
+                                        live_cfg.allow_flash_safe_mode
+                                            && rmode == ProbeMode::FlashWrite,
+                                        live_cfg.flash_min_interval_s,
+                                    );
+                                    let _ = ui_tx.send(UiUpdate::PreviewHs {
+                                        hue: h,
+                                        sat: s,
+                                        live_brightness: (rb.brightness * 2).min(9),
+                                    });
+                                    let _ = ui_tx.send(UiUpdate::TestResult {
+                                        message: msg,
+                                        ok: Some(true),
+                                        awaiting_verdict: false,
+                                    });
+                                }
+                                Err(e) => {
+                                    log_line("test", &format!("ROYUAN test failed: {e}"));
+                                    let user_msg = if e.contains("os error 31") {
+                                        "Keyboard endpoint stalled (error 31). Unplug & replug USB cable."
+                                            .to_string()
+                                    } else {
+                                        format!("ROYUAN read failed: {e}")
+                                    };
+                                    let _ = ui_tx.send(UiUpdate::TestResult {
+                                        message: user_msg,
+                                        ok: Some(false),
+                                        awaiting_verdict: false,
+                                    });
+                                }
+                            }
+                            last_retry_at = None;
+                            wake(hwnd_raw, WM_WORKER_EVENT);
+                            continue;
+                        }
                         if let Ok(Some(orgb)) = OpenRgbSink::try_connect_default() {
                             let name = orgb.device_name().to_string();
                             let msg = format!("OK (OpenRGB Direct: {name}) - RAM-only mode ready.");
@@ -401,8 +474,46 @@ fn worker_loop(
                 }
                 WorkerCommand::TestColorTeal => {
                     let Some((dev, _)) = selected else {
+                        if let Some(roy) = available_royuan_devices(&api).into_iter().next() {
+                            sink = None;
+                            active_device = None;
+                            active_royuan = None;
+                            active_openrgb_name = None;
+                            verdict_hold = true;
+                            last_seen_royuan = Some(roy.clone());
+                            match RoyuanHidSink::open_candidate(&api, &roy).and_then(|mut s| {
+                                s.set_brightness(active_brightness.max(5))?;
+                                s.set_color(128, 255)
+                            }) {
+                                Ok(()) => {
+                                    let _ = ui_tx.send(UiUpdate::PreviewHs {
+                                        hue: 128,
+                                        sat: 255,
+                                        live_brightness: active_brightness.max(5),
+                                    });
+                                    let _ = ui_tx.send(UiUpdate::TestResult {
+                                        message: format!(
+                                            "Sent teal ({} ROYUAN). Power-cycle keyboard, then pick below:",
+                                            roy.display_name()
+                                        ),
+                                        ok: None,
+                                        awaiting_verdict: true,
+                                    });
+                                }
+                                Err(e) => {
+                                    verdict_hold = false;
+                                    let _ = ui_tx.send(UiUpdate::TestResult {
+                                        message: format!("ROYUAN color test failed: {e}"),
+                                        ok: Some(false),
+                                        awaiting_verdict: false,
+                                    });
+                                }
+                            }
+                            wake(hwnd_raw, WM_WORKER_EVENT);
+                            continue;
+                        }
                         let _ = ui_tx.send(UiUpdate::TestResult {
-                            message: "No VIA keyboard connected to test.".into(),
+                            message: "No VIA or ROYUAN keyboard connected to test.".into(),
                             ok: Some(false),
                             awaiting_verdict: false,
                         });
@@ -561,10 +672,11 @@ fn worker_loop(
                     wake(hwnd_raw, WM_WORKER_EVENT);
                 }
                 WorkerCommand::SaveVerdict(mode) => {
-                    let target = selected
-                        .map(|(d, _)| d)
-                        .or_else(|| last_seen_device.clone());
-                    let Some(dev) = target else {
+                    let via_target = selected
+                        .map(|(d, _)| (d.vid, d.pid, d.short_label()))
+                        .or_else(|| last_seen_device.as_ref().map(|d| (d.vid, d.pid, d.short_label())))
+                        .or_else(|| last_seen_royuan.as_ref().map(|d| (d.vid, d.pid, d.short_label())));
+                    let Some((vid, pid, label)) = via_target else {
                         let _ = ui_tx.send(UiUpdate::TestResult {
                             message: "Reconnect keyboard before saving verdict.".into(),
                             ok: Some(false),
@@ -580,8 +692,8 @@ fn worker_loop(
                     {
                         let mut guard = shared.0.lock().unwrap();
                         guard.config.set_probe_record(
-                            dev.vid,
-                            dev.pid,
+                            vid,
+                            pid,
                             ProbeRecord {
                                 mode,
                                 verified_at: format!("unix:{ts}"),
@@ -595,13 +707,12 @@ fn worker_loop(
                     last_retry_at = None;
                     let (msg, ok) = match mode {
                         ProbeMode::RamOnly => (
-                            format!("Saved {} as RAM-only. Ambience unlocked.", dev.short_label()),
+                            format!("Saved {label} as RAM-only. Ambience unlocked."),
                             Some(true),
                         ),
                         _ => (
                             format!(
-                                "Saved {} as flash-write. Streaming stays blocked.",
-                                dev.short_label()
+                                "Saved {label} as flash-write. Streaming stays blocked."
                             ),
                             Some(false),
                         ),
@@ -721,65 +832,219 @@ fn worker_loop(
 
             match select_preferred_device(&avail, &cfg) {
                 None => {
-                    // Fallback Tier 2: check if a local OpenRGB SDK server (`127.0.0.1:6742`)
-                    // is running with a Direct-mode keyboard (RAM-only, zero flash writes).
-                    let can_try_orgb = active_openrgb_name.is_some()
-                        || last_openrgb_try
-                            .map(|t| t.elapsed() >= Duration::from_secs(15))
-                            .unwrap_or(true);
-                    if sink.is_none() && can_try_orgb {
-                        last_openrgb_try = Some(Instant::now());
-                        if let Ok(Some(mut orgb)) = OpenRgbSink::try_connect_default() {
-                            smoother.clear_last_sent();
-                            let cur = smoother.current_hs();
-                            if orgb.sync_on_connect(cfg.brightness, cur.hue, cur.sat).is_ok() {
-                                let name = orgb.device_name().to_string();
-                                log_line("openrgb", &format!("connected Direct mode: {name}"));
-                                active_brightness = cfg.brightness;
-                                active_device = None;
-                                active_flash_safe = false;
-                                active_openrgb_name = Some(name.clone());
-                                sink = Some(Box::new(orgb));
-                                backoff = Duration::from_secs(1);
-                                send_status(
-                                    format!("Connected: {name} (OpenRGB)"),
-                                    TrayIconKind::Connected,
-                                    true,
-                                    name,
-                                    "OpenRGB".into(),
-                                    "Direct (RAM)".into(),
-                                    ProbeMode::RamOnly,
-                                    false,
-                                    cfg.flash_min_interval_s,
-                                );
+                    // Fallback Tier 3: check ROYUAN (`0x3151`/`0x38A9`/`0x39AB`, `0xFFFF:0x0002`)
+                    // keyboards such as YUNZII B75 PRO, Attack Shark K86, Akko, MonsGeek, Ajazz.
+                    if let Some(roy) = available_royuan_devices(&api).into_iter().next() {
+                        active_openrgb_name = None;
+                        let rmode = cfg.probe_mode(roy.vid, roy.pid);
+                        last_seen_royuan = Some(roy.clone());
+                        if rmode == ProbeMode::RamOnly
+                            || (rmode == ProbeMode::FlashWrite && cfg.allow_flash_safe_mode)
+                        {
+                            let is_flash_safe = rmode == ProbeMode::FlashWrite;
+                            let same_roy = active_royuan
+                                .as_ref()
+                                .map(|d| d.vid == roy.vid && d.pid == roy.pid && d.path == roy.path)
+                                .unwrap_or(false);
+                            if !same_roy || sink.is_none() || active_flash_safe != is_flash_safe {
+                                match RoyuanHidSink::open_candidate(&api, &roy) {
+                                    Ok(mut new_sink) => match new_sink.read_device_state() {
+                                        Ok(rb) => {
+                                            smoother.clear_last_sent();
+                                            let cur = smoother.current_hs();
+                                            if new_sink
+                                                .sync_on_connect(cfg.brightness, cur.hue, cur.sat)
+                                                .is_ok()
+                                            {
+                                                log_line(
+                                                    "royuan",
+                                                    &format!(
+                                                        "verified {} {:04x}:{:04x} ID={} mode={} bri={} flag={}",
+                                                        roy.short_label(),
+                                                        roy.vid,
+                                                        roy.pid,
+                                                        rb.device_id,
+                                                        rb.mode,
+                                                        rb.brightness,
+                                                        rb.flags
+                                                    ),
+                                                );
+                                                active_brightness = cfg.brightness;
+                                                active_device = None;
+                                                active_royuan = Some(roy.clone());
+                                                active_flash_safe = is_flash_safe;
+                                                sink = Some(Box::new(new_sink));
+                                                backoff = Duration::from_secs(1);
+                                                last_send_at = Some(Instant::now());
+                                                send_status(
+                                                    format!(
+                                                        "Connected: {} (ROYUAN)",
+                                                        roy.short_label()
+                                                    ),
+                                                    TrayIconKind::Connected,
+                                                    true,
+                                                    roy.display_name(),
+                                                    roy.transport.label().into(),
+                                                    "ROYUAN (0-4, FX 1)".into(),
+                                                    rmode,
+                                                    is_flash_safe,
+                                                    cfg.flash_min_interval_s,
+                                                );
+                                            }
+                                        }
+                                        Err(e) => {
+                                            log_line("royuan", &format!("readback failed: {e}"));
+                                            if e.contains("os error 31") {
+                                                send_status(
+                                                    format!("Unplug & replug {}", roy.display_name()),
+                                                    TrayIconKind::Blocked,
+                                                    false,
+                                                    roy.display_name(),
+                                                    roy.transport.label().into(),
+                                                    "ROYUAN (0-4, FX 1)".into(),
+                                                    rmode,
+                                                    false,
+                                                    cfg.flash_min_interval_s,
+                                                );
+                                                let _ = ui_tx.send(UiUpdate::TestResult {
+                                                    message: "Keyboard endpoint stalled (error 31). Unplug & replug USB cable.".into(),
+                                                    ok: Some(false),
+                                                    awaiting_verdict: false,
+                                                });
+                                                wake(hwnd_raw, WM_WORKER_EVENT);
+                                            }
+                                            backoff = next_backoff(backoff);
+                                        }
+                                    },
+                                    Err(e) => {
+                                        log_line("royuan", &e);
+                                        backoff = next_backoff(backoff);
+                                    }
+                                }
+                            }
+                        } else {
+                            let key = (roy.vid, roy.pid, roy.transport);
+                            sink = None;
+                            active_device = None;
+                            active_royuan = None;
+                            active_flash_safe = false;
+                            send_status(
+                                format!("Setup needed: {} ({})", roy.short_label(), rmode.as_str()),
+                                TrayIconKind::Blocked,
+                                true,
+                                roy.display_name(),
+                                roy.transport.label().into(),
+                                "ROYUAN (0-4, FX 1)".into(),
+                                rmode,
+                                false,
+                                cfg.flash_min_interval_s,
+                            );
+                            if last_auto_tested_key != Some(key) {
+                                last_auto_tested_key = Some(key);
+                                match RoyuanHidSink::open_candidate(&api, &roy)
+                                    .and_then(|mut s| s.read_device_state())
+                                {
+                                    Ok(rb) => {
+                                        let (h, s) = rb.hs_255();
+                                        let msg = format!(
+                                            "Step 1 OK ({} ID {}) - Mode {} Bri {} Flag {}. Click Test Color (Teal).",
+                                            roy.display_name(),
+                                            rb.device_id,
+                                            rb.mode,
+                                            rb.brightness,
+                                            rb.flags
+                                        );
+                                        log_line("setup", &msg);
+                                        let _ = ui_tx.send(UiUpdate::PreviewHs {
+                                            hue: h,
+                                            sat: s,
+                                            live_brightness: (rb.brightness * 2).min(9),
+                                        });
+                                        let _ = ui_tx.send(UiUpdate::TestResult {
+                                            message: msg,
+                                            ok: Some(true),
+                                            awaiting_verdict: false,
+                                        });
+                                    }
+                                    Err(e) => {
+                                        log_line("setup", &format!("ROYUAN auto-test failed: {e}"));
+                                        let _ = ui_tx.send(UiUpdate::TestResult {
+                                            message: format!(
+                                                "Detected {}, waiting for reply: {e}",
+                                                roy.short_label()
+                                            ),
+                                            ok: Some(false),
+                                            awaiting_verdict: false,
+                                        });
+                                    }
+                                }
+                                wake(hwnd_raw, WM_WORKER_EVENT);
+                            }
+                            backoff = next_backoff(backoff);
+                        }
+                    } else {
+                        active_royuan = None;
+                        // Fallback Tier 2: check if a local OpenRGB SDK server (`127.0.0.1:6742`)
+                        // is running with a Direct-mode keyboard (RAM-only, zero flash writes).
+                        let can_try_orgb = active_openrgb_name.is_some()
+                            || last_openrgb_try
+                                .map(|t| t.elapsed() >= Duration::from_secs(15))
+                                .unwrap_or(true);
+                        if sink.is_none() && can_try_orgb {
+                            last_openrgb_try = Some(Instant::now());
+                            if let Ok(Some(mut orgb)) = OpenRgbSink::try_connect_default() {
+                                smoother.clear_last_sent();
+                                let cur = smoother.current_hs();
+                                if orgb.sync_on_connect(cfg.brightness, cur.hue, cur.sat).is_ok() {
+                                    let name = orgb.device_name().to_string();
+                                    log_line("openrgb", &format!("connected Direct mode: {name}"));
+                                    active_brightness = cfg.brightness;
+                                    active_device = None;
+                                    active_flash_safe = false;
+                                    active_openrgb_name = Some(name.clone());
+                                    sink = Some(Box::new(orgb));
+                                    backoff = Duration::from_secs(1);
+                                    send_status(
+                                        format!("Connected: {name} (OpenRGB)"),
+                                        TrayIconKind::Connected,
+                                        true,
+                                        name,
+                                        "OpenRGB".into(),
+                                        "Direct (RAM)".into(),
+                                        ProbeMode::RamOnly,
+                                        false,
+                                        cfg.flash_min_interval_s,
+                                    );
+                                }
                             }
                         }
-                    }
 
-                    if active_openrgb_name.is_none() {
-                        sink = None;
-                        active_device = None;
-                        active_flash_safe = false;
-                        last_seen_device = None;
-                        last_auto_tested_key = None;
-                        send_status(
-                            "Disconnected".into(),
-                            TrayIconKind::Disconnected,
-                            false,
-                            "VIA Keyboard".into(),
-                            "None".into(),
-                            "QMK (0-255, FX 1)".into(),
-                            ProbeMode::Unverified,
-                            false,
-                            cfg.flash_min_interval_s,
-                        );
-                        let _ = ui_tx.send(UiUpdate::TestResult {
-                            message: "Plug in USB, 2.4G dongle, pair BT, or enable OpenRGB Server (port 6742).".into(),
-                            ok: None,
-                            awaiting_verdict: false,
-                        });
-                        wake(hwnd_raw, WM_WORKER_EVENT);
-                        backoff = next_backoff(backoff);
+                        if active_openrgb_name.is_none() {
+                            sink = None;
+                            active_device = None;
+                            active_flash_safe = false;
+                            last_seen_device = None;
+                            last_seen_royuan = None;
+                            last_auto_tested_key = None;
+                            send_status(
+                                "Disconnected".into(),
+                                TrayIconKind::Disconnected,
+                                false,
+                                "VIA Keyboard".into(),
+                                "None".into(),
+                                "QMK (0-255, FX 1)".into(),
+                                ProbeMode::Unverified,
+                                false,
+                                cfg.flash_min_interval_s,
+                            );
+                            let _ = ui_tx.send(UiUpdate::TestResult {
+                                message: "Plug in USB, 2.4G dongle, pair BT, or enable OpenRGB Server (port 6742).".into(),
+                                ok: None,
+                                awaiting_verdict: false,
+                            });
+                            wake(hwnd_raw, WM_WORKER_EVENT);
+                            backoff = next_backoff(backoff);
+                        }
                     }
                 }
                 Some((chosen, mode))
@@ -1014,7 +1279,8 @@ fn worker_loop(
         }
 
         // Skip screen capture completely while no keyboard is actively unlocked for streaming.
-        let is_streaming = sink.is_some() && (active_device.is_some() || active_openrgb_name.is_some());
+        let is_streaming = sink.is_some()
+            && (active_device.is_some() || active_royuan.is_some() || active_openrgb_name.is_some());
         if !is_streaming {
             gdi_capturer = None;
             #[cfg(feature = "dxgi-capture")]
@@ -1026,14 +1292,19 @@ fn worker_loop(
         }
 
         let is_cinema = cfg.ambience_mode == AmbienceMode::Cinema;
+        let is_royuan = active_royuan.is_some();
         let active_transport = sink
             .as_ref()
             .map(|s| s.transport())
             .unwrap_or(Transport::Usb);
-        let eff_fps = match active_transport {
-            Transport::Usb | Transport::OpenRgb => cfg.capture_fps,
-            Transport::Wireless24g => cfg.capture_fps.min(if is_cinema { 6 } else { 3 }),
-            Transport::Bluetooth => cfg.capture_fps.min(if is_cinema { 3 } else { 2 }),
+        let eff_fps = if is_royuan {
+            cfg.capture_fps.min(2)
+        } else {
+            match active_transport {
+                Transport::Usb | Transport::OpenRgb => cfg.capture_fps,
+                Transport::Wireless24g => cfg.capture_fps.min(if is_cinema { 6 } else { 3 }),
+                Transport::Bluetooth => cfg.capture_fps.min(if is_cinema { 3 } else { 2 }),
+            }
         }
         .max(1);
         let frame_period = Duration::from_secs_f64(1.0 / eff_fps as f64);
@@ -1144,6 +1415,8 @@ fn worker_loop(
             let is_cinema = cfg.ambience_mode == AmbienceMode::Cinema;
             let (db_h, db_s) = if active_flash_safe {
                 (FLASH_SAFE_DEADBAND_HUE, FLASH_SAFE_DEADBAND_SAT)
+            } else if is_royuan {
+                (ROYUAN_DEADBAND_HUE, ROYUAN_DEADBAND_SAT)
             } else if is_cinema {
                 (CINEMA_DEADBAND_HUE, CINEMA_DEADBAND_SAT)
             } else {
@@ -1222,6 +1495,8 @@ fn worker_loop(
                     if let Some(hs) = pending_color {
                         let min_interval = if active_flash_safe {
                             Duration::from_secs(cfg.flash_min_interval_s)
+                        } else if is_royuan {
+                            ROYUAN_MIN_STREAM_INTERVAL
                         } else if is_cinema {
                             transport.cinema_min_interval()
                         } else {
@@ -1235,8 +1510,17 @@ fn worker_loop(
                                 let led_hue = calibrate_led_hue(hs.hue);
                                 if let Err(e) = active_sink.set_color(led_hue, hs.sat) {
                                     log_line("hid", &format!("set_color failed: {e}"));
+                                    if e.contains("os error 31") {
+                                        let _ = ui_tx.send(UiUpdate::TestResult {
+                                            message: "Keyboard endpoint stalled (error 31). Unplug & replug USB cable.".into(),
+                                            ok: Some(false),
+                                            awaiting_verdict: false,
+                                        });
+                                        wake(hwnd_raw, WM_WORKER_EVENT);
+                                    }
                                     sink = None;
                                     active_device = None;
+                                    active_royuan = None;
                                     active_openrgb_name = None;
                                 } else {
                                     pending_color = None;

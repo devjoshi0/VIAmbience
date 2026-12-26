@@ -7,6 +7,7 @@ pub mod log_util;
 pub mod mutex;
 pub mod openrgb;
 pub mod panel;
+pub mod royuan;
 pub mod startup;
 pub mod tray;
 pub mod updater;

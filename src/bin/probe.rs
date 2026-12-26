@@ -9,6 +9,7 @@ use viambience::hid::{
 };
 use viambience::log_util::log_line;
 use viambience::mutex::SingleInstanceGuard;
+use viambience::royuan::{available_royuan_devices, RoyuanHidSink};
 
 fn iso_like_timestamp() -> String {
     let secs = SystemTime::now()
@@ -189,6 +190,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let list_only = args.iter().any(|a| a == "--list-hid");
     let include_all = args.iter().any(|a| a == "--all");
+    let royuan_only = args.iter().any(|a| a == "--probe-royuan");
 
     let Some(_guard) = SingleInstanceGuard::try_acquire() else {
         eprintln!(
@@ -207,6 +209,30 @@ fn main() {
 
     if list_only {
         print_hid_list(&api, include_all);
+        return;
+    }
+
+    if royuan_only {
+        let devices = available_royuan_devices(&api);
+        if devices.is_empty() {
+            println!("No ROYUAN command interface (0xFFFF:0x0002) detected.");
+            return;
+        }
+        for d in devices {
+            println!(
+                "=== Read-only ROYUAN probe: {} ({:04x}:{:04x}) ===",
+                d.short_label(),
+                d.vid,
+                d.pid
+            );
+            match RoyuanHidSink::open_candidate(&api, &d).and_then(|mut s| s.read_device_state()) {
+                Ok(rb) => println!(
+                    "OK id={} mode={} speed={} bri={} flags={} RGB=({}, {}, {})",
+                    rb.device_id, rb.mode, rb.speed, rb.brightness, rb.flags, rb.r, rb.g, rb.b
+                ),
+                Err(e) => println!("Readback error: {e}"),
+            }
+        }
         return;
     }
 
